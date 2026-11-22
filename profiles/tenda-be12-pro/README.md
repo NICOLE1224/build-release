@@ -48,3 +48,24 @@ radio, so the patch deauthenticates the partner links of each MLO client during
 association and no MLO client completes the 4-way handshake. The BE12 Pro uses
 mt7996 and does not need the workaround. The removal is pinned by SHA-256; a
 changed or missing patch fails preparation so that the removal is reviewed.
+
+## MT7987 WED test patches
+
+This test branch adds MT7987 WED v3.1 and RRO support from the unmerged
+OpenWrt pull request #26802 (head `597f2085`). Without it, X-WRT handles the
+MT7987 WED like the MT7988 one and fails to attach it because there is no WO
+microcontroller.
+
+- `patches/kernel/980-...` is the pull request's kernel patch, unchanged.
+  `prepare.sh` copies it into `target/linux/mediatek/patches-6.18`. X-WRT's
+  natflow patch 995 still applies after it, with fuzz.
+- `patches/mt76/110-...` to `114-...` are the pull request's mt76 patches,
+  rebased onto ptpt52/mt76 `20261107`, the version X-WRT uses. Only 110 needed
+  a change: in `mt76_wed_offload_enable()` it keeps ptpt52's non-blocking
+  `-EBUSY` return and applies only the token range change. `prepare.sh`
+  copies the patches into `package/kernel/mt76/patches`. It fails if X-WRT
+  moves to another mt76 version, so that the patches are adapted again.
+
+The patches also change shared WED and mt76 reset code used by other
+platforms. Treat this firmware as a test build. The workflow on this branch
+uploads it as an Actions artifact and does not publish a release.

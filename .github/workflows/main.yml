@@ -1,4 +1,6 @@
-name: x-wrt-tenda-be12-pro
+# Test build of the MT7987 WED patches. It publishes only an Actions artifact,
+# never a release, so it cannot replace the official BE12 Pro release assets.
+name: x-wrt-tenda-be12-pro-mt7987-wed-test
 
 on:
   workflow_dispatch:
@@ -9,7 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}
@@ -22,8 +24,6 @@ jobs:
     steps:
       - name: Checkout build definition
         uses: actions/checkout@v7
-        with:
-          ref: tenda-be12-pro
 
       - name: Resolve official release
         id: release
@@ -152,18 +152,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v7
         with:
-          name: x-wrt-tenda-be12-pro=mediatek-filogic
+          name: x-wrt-tenda-be12-pro-mt7987-wed-test
           path: |
             x-wrt/rom/
             build-manifest.txt
-
-      - name: Publish release assets
-        uses: ncipollo/release-action@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ steps.release.outputs.release_tag }}
-          name: X-WRT BE12 Pro ${{ steps.release.outputs.release_tag }}
-          artifacts: x-wrt/rom/*.bin,x-wrt/rom/sha256sums.txt,build-manifest.txt
-          allowUpdates: true
-          removeArtifacts: true
-          replacesArtifacts: true

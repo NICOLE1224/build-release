@@ -132,7 +132,35 @@ drop_official_patch() {
 	rm "$patch_file"
 }
 
+install_patch_files() {
+	from_dir=$1
+	to_dir=$2
+
+	set -- "$from_dir"/*.patch
+	[ -f "$1" ] || die "no patches in $from_dir"
+	mkdir -p "$to_dir"
+	for patch_file in "$@"; do
+		[ ! -e "$to_dir/${patch_file##*/}" ] ||
+			die "$to_dir/${patch_file##*/} already exists"
+		cp "$patch_file" "$to_dir/"
+	done
+}
+
+install_mt7987_wed_patches() {
+	kernel_dir="$source_root/$MT7987_WED_KERNEL_PATCH_DIR"
+	mt76_dir="$source_root/package/kernel/mt76"
+
+	[ -d "$kernel_dir" ] ||
+		die "$kernel_dir is missing; re-check the MT7987 WED kernel patch"
+	grep -Fqx "PKG_SOURCE_VERSION:=$MT7987_WED_MT76_VERSION" "$mt76_dir/Makefile" ||
+		die "mt76 is not $MT7987_WED_MT76_VERSION; re-adapt the MT7987 WED mt76 patches"
+	install_patch_files "$profile_dir/patches/kernel" "$kernel_dir"
+	install_patch_files "$profile_dir/patches/mt76" "$mt76_dir/patches"
+}
+
 [ -d "$source_root/feeds/packages/.git" ] || die "run feeds update before this script"
+
+install_mt7987_wed_patches
 
 drop_official_patch \
 	"$source_root/package/network/services/hostapd/patches/$HOSTAPD_DROP_PATCH" \

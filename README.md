@@ -1,5 +1,10 @@
 # X-WRT firmware build definitions
 
+> **Test branch `test/mt7987-wed`:** this branch builds the BE12 Pro with the
+> MT7987 WED test patches described in
+> [`profiles/tenda-be12-pro/README.md`](profiles/tenda-be12-pro/README.md#mt7987-wed-test-patches).
+> Its workflow uploads an Actions artifact only and never publishes a release.
+
 This branch builds a customized Tenda BE12 Pro image from an exact official
 [`x-wrt/x-wrt`](https://github.com/x-wrt/x-wrt) release tag. It does not require
 long-lived source or feed forks.
