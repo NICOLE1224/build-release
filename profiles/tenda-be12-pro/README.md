@@ -65,6 +65,11 @@ microcontroller.
   `-EBUSY` return and applies only the token range change. `prepare.sh`
   copies the patches into `package/kernel/mt76/patches`. It fails if X-WRT
   moves to another mt76 version, so that the patches are adapted again.
+- `patches/mt76/115-...` is a local fix that is not part of the pull request.
+  An mtk_eth FE reset, such as one from the ADMA hang monitor, also resets
+  WDMA. If mt76 restarts WED before that reset finishes, WDMA is left
+  unprogrammed and Wi-Fi RX stops. The patch makes mt76 wait for the FE reset
+  and schedules a full Wi-Fi recovery when it misses it.
 
 The patches also change shared WED and mt76 reset code used by other
 platforms. Treat this firmware as a test build. The workflow on this branch
