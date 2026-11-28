@@ -15,30 +15,38 @@ break this wait:
   or the wait timed out, a done count is left behind. On the next FE
   reset the SER does not wait. It programs WDMA, and the FE reset then
   clears it.
-- The wait lasts only 3 seconds. An FE reset whose warm reset fails
-  takes longer than that.
+- The wait lasts only 3 seconds. On MT7987 an FE reset whose warm reset
+  failed has taken about 4 seconds.
 
 In both cases WDMA is left with zero ring bases and DMA disabled while
 WED stays running. Wi-Fi RX to the host stops within a minute: new
 clients cannot authenticate, and associated ones are dropped for
 inactivity. A full SER restores the datapath.
 
-Reinitialize both completions before the FE reset sets
-MT76_STATE_WED_RESET and triggers the SER. Wait up to 10 seconds for the
-FE reset to finish. On WED v3 and later, when the FE reset completes and
-no SER is waiting for it, queue a full recovery on the ordered mt76
-workqueue. That full recovery is the same as writing "<band>,8" to
-sys_recovery, and it runs after any reset already queued.
+Each completion is now reinitialized by the side that waits for it,
+before that side lets the other side complete it.
+mt76_wed_dma_reset() reinitializes wed_reset_complete before it
+completes wed_reset. mt7996_mmio_wed_reset() reinitializes wed_reset
+before it sets MT76_STATE_WED_RESET. A back-to-back FE reset therefore
+cannot drop the completion that an earlier SER is still waiting for.
+
+The wait is raised to 10 seconds. The reinit and the longer wait also
+apply to mt7915, which shares mt76_wed_dma_reset().
+
+On WED v3 and later, when the FE reset completes and no SER is waiting
+for it, work is queued on the ordered mt76 workqueue. That work requests
+a full recovery the same way a failed WED DMA reset does, by setting
+recovery.restart and queueing reset_work.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  mt7996/dma.c    |  2 ++
  mt7996/init.c   |  2 ++
- mt7996/mac.c    | 11 +++++++++++
- mt7996/mmio.c   | 35 ++++++++++++++++++++++++++++++++++-
+ mt7996/mac.c    | 16 ++++++++++++++++
+ mt7996/mmio.c   | 29 ++++++++++++++++++++++++++++-
  mt7996/mt7996.h |  3 +++
- wed.c           |  6 +++++-
- 6 files changed, 57 insertions(+), 2 deletions(-)
+ wed.c           | 11 ++++++++++-
+ 6 files changed, 61 insertions(+), 2 deletions(-)
 
 diff --git a/mt7996/dma.c b/mt7996/dma.c
 index 8405a4e..cfc424e 100644
@@ -75,10 +83,10 @@ index 4003ba6..a75d679 100644
  	cancel_work_sync(&dev->wed_rro.work);
  	cancel_work_sync(&dev->reset_work);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 882462e..a65c7de 100644
+index 882462e..fce416e 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2925,6 +2925,17 @@ skip_coredump:
+@@ -2925,6 +2925,22 @@ skip_coredump:
  	queue_work(dev->mt76.wq, &dev->reset_work);
  }
  
@@ -87,39 +95,38 @@ index 882462e..a65c7de 100644
 +	struct mt7996_dev *dev = container_of(work, struct mt7996_dev,
 +					      wed_fe_reset_work);
 +
-+	/* Same as writing "<band>,8" to debugfs sys_recovery */
-+	mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
-+	dev->recovery.state |= MT_MCU_CMD_WDT_MASK;
-+	mt7996_reset(dev);
++	/* A full reset restarts the ieee80211_hw, so it must be registered */
++	if (!dev->recovery.hw_init_done)
++		return;
++
++	/* Full recovery, as when a WED DMA reset fails. Running on the ordered
++	 * mt76 workqueue keeps this write from racing the reset work.
++	 */
++	dev->recovery.restart = true;
++	queue_work(dev->mt76.wq, &dev->reset_work);
 +}
 +
  void mt7996_reset(struct mt7996_dev *dev)
  {
  	if (!dev->recovery.hw_init_done)
 diff --git a/mt7996/mmio.c b/mt7996/mmio.c
-index 8705c7d..9b87378 100644
+index 8705c7d..3eea7c2 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
-@@ -458,6 +458,18 @@ static int mt7996_mmio_wed_reset(struct mtk_wed_device *wed)
+@@ -458,6 +458,12 @@ static int mt7996_mmio_wed_reset(struct mtk_wed_device *wed)
  
  	ASSERT_RTNL();
  
-+	if (test_bit(MT76_STATE_WED_RESET, &mphy->state))
-+		return -EBUSY;
-+
-+	/* An earlier FE reset whose SER failed or timed out leaves these
-+	 * completions done. The SER would then restart WED and program WDMA
-+	 * before this FE reset clears WDMA again. Reinitialize them before
-+	 * setting the bit, so no SER can complete them in between. Only the
-+	 * FE reset sets the bit, under RTNL and the WED hw_lock.
++	/* Drop a completion that a SER posted after an earlier FE reset gave
++	 * up waiting for it. Do it before setting the bit, which allows the
++	 * SER to complete it again.
 +	 */
 +	reinit_completion(&mdev->mmio.wed_reset);
-+	reinit_completion(&mdev->mmio.wed_reset_complete);
 +
  	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state))
  		return -EBUSY;
  
-@@ -477,6 +489,27 @@ out:
+@@ -477,6 +483,27 @@ out:
  
  	return ret;
  }
@@ -134,7 +141,7 @@ index 8705c7d..9b87378 100644
 +
 +	/* Only the NETSYS v3 FE reset resets WDMA */
 +	if (waiting || wed->version < MTK_WED_HW_V3 ||
-+	    !dev->recovery.hw_init_done)
++	    !test_bit(MT76_STATE_INITIALIZED, &mdev->phy.state))
 +		return;
 +
 +	/* The FE reset has cleared WDMA, and no SER is waiting to program it
@@ -147,7 +154,7 @@ index 8705c7d..9b87378 100644
  #endif
  
  /* WED v3.1 uses RRO v3.1 on MT7992/MT7990 and RRO v3 on MT7996. */
-@@ -667,7 +700,7 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
+@@ -667,7 +694,7 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
  	wed->wlan.flow_prio = mt76_wed_flow_prio;
  	if (!hif2) {
  		wed->wlan.reset = mt7996_mmio_wed_reset;
@@ -179,17 +186,24 @@ index 1f7f285..3e35255 100644
  void mt7996_mac_update_stats(struct mt7996_phy *phy);
  void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
 diff --git a/wed.c b/wed.c
-index e7220bd..dde95f2 100644
+index e7220bd..4aceb90 100644
 --- a/wed.c
 +++ b/wed.c
-@@ -237,7 +237,11 @@ void mt76_wed_dma_reset(struct mt76_dev *dev)
+@@ -235,9 +235,18 @@ void mt76_wed_dma_reset(struct mt76_dev *dev)
+ 	if (!test_bit(MT76_STATE_WED_RESET, &dev->phy.state))
+ 		return;
  
++	/* mtk_wed_fe_reset_complete() completes this even when no SER waited
++	 * for it. Drop such a stale completion before letting the FE reset
++	 * continue, or the wait below returns before the FE reset is done.
++	 */
++	reinit_completion(&mmio->wed_reset_complete);
  	complete(&mmio->wed_reset);
  
 -	if (!wait_for_completion_timeout(&mmio->wed_reset_complete, 3 * HZ))
 +	/* On NETSYS v3 the FE reset also resets WDMA, so WED must not be
-+	 * restarted before it finishes. A failed warm reset alone can take
-+	 * about 4 seconds.
++	 * restarted before it finishes. On MT7987 an FE reset whose warm
++	 * reset failed has taken about 4 seconds.
 +	 */
 +	if (!wait_for_completion_timeout(&mmio->wed_reset_complete, 10 * HZ))
  		dev_err(dev->dev, "wed reset complete timeout\n");
