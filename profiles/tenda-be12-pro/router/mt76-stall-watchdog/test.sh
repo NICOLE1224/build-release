@@ -12,6 +12,7 @@ cat > "$T/conf" <<EOF
 RUN=$T/run
 SNAP_DIR=$T/snap
 BAND0_IFACES="phy0.0-ap0 phy0.0-ap1"
+AP_IFACES="phy0.0-ap1 phy0.1-ap0"
 DRY_RUN=1
 EOF
 
@@ -39,9 +40,13 @@ logread() { cat "$LOGREAD_FILE"; }
 iw() {	# iw dev <if> station dump
 	case $2 in
 	phy0.0-ap1) cat "$T/iw-ap1" ;;
+	phy0.1-ap0) cat "$T/iw-5g" 2>/dev/null ;;
 	*) : ;;
 	esac
 }
+UBUS_CALLS=$T/ubus
+UBUS_RC=0
+ubus() { echo "$*" >> "$UBUS_CALLS"; return "$UBUS_RC"; }
 
 cat > "$MT/tx_stats" <<'EOF'
 Tx attempts:   187682 (MPDUs)
@@ -177,5 +182,56 @@ check "recovery recorded" 11000 "$(cat "$HIST")"
 echo 1 > "$MT/vow_atf"
 enforce_vow_atf
 check "vow_atf forced to 0" 0 "$(cat "$MT/vow_atf")"
+
+# rekey after recovery: deauth every STA associated before the recovery
+cat > "$T/iw-ap1" <<'EOF2'
+Station aa:aa:aa:aa:aa:01 (on phy0.0-ap1)
+	rx packets:	100
+	connected time:	3600 seconds
+Station aa:aa:aa:aa:aa:02 (on phy0.0-ap1)
+	rx packets:	5
+	connected time:	10 seconds
+EOF2
+cat > "$T/iw-5g" <<'EOF2'
+Station bb:bb:bb:bb:bb:01 (on phy0.1-ap0)
+	connected time:	29 seconds
+Station bb:bb:bb:bb:bb:02 (on phy0.1-ap0)
+	connected time:	28 seconds
+EOF2
+UPTIME=20000 last_rec=19970
+check "old STAs across all APs" "aa:aa:aa:aa:aa:01 bb:bb:bb:bb:bb:01" \
+	"$(for i in $(ap_ifaces); do old_stations "$i" 29; done | tr '\n' ' ' | sed 's/ $//')"
+
+: > "$LOGS"; : > "$UBUS_CALLS"
+DRY_RUN=1 REKEY_AFTER_RECOVERY=1
+rekey_stations
+check "rekey dry run calls no ubus" 0 "$(wc -l < "$UBUS_CALLS" | tr -d ' ')"
+check "rekey dry run logged" 1 \
+	"$(grep -c '^DRY_RUN would deauthenticate 2 STAs.*phy0.0-ap1/aa:aa:aa:aa:aa:01 phy0.1-ap0/bb:bb:bb:bb:bb:01$' "$LOGS")"
+
+: > "$LOGS"; : > "$UBUS_CALLS"
+DRY_RUN=0
+rekey_stations
+check "rekey deauths old STAs only" 2 "$(wc -l < "$UBUS_CALLS" | tr -d ' ')"
+check "rekey ubus call" 1 "$(grep -cF 'hostapd.phy0.0-ap1 del_client {"addr":"aa:aa:aa:aa:aa:01","reason":2,"deauth":true,"ban_time":0}' "$UBUS_CALLS")"
+check "rekey skips STAs that reassociated" 0 "$(grep -cE 'aa:02|bb:02' "$UBUS_CALLS")"
+check "rekey logged" 1 "$(grep -c '^deauthenticated 2 STAs associated before the recovery (failed 0)' "$LOGS")"
+
+: > "$LOGS"; : > "$UBUS_CALLS"
+UBUS_RC=1
+rekey_stations
+check "rekey counts ubus failures" 1 "$(grep -c '^deauthenticated 0 STAs .*(failed 2)' "$LOGS")"
+UBUS_RC=0
+
+: > "$LOGS"; : > "$UBUS_CALLS"
+REKEY_AFTER_RECOVERY=0
+rekey_stations
+check "rekey disabled" 0 "$(cat "$UBUS_CALLS" "$LOGS" | wc -l | tr -d ' ')"
+REKEY_AFTER_RECOVERY=1
+
+: > "$LOGS"; : > "$UBUS_CALLS"
+UPTIME=30000
+rekey_stations
+check "nothing to rekey logs nothing" 0 "$(cat "$UBUS_CALLS" "$LOGS" | wc -l | tr -d ' ')"
 
 exit $fail

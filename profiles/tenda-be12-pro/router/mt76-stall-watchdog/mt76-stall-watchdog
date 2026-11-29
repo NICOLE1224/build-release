@@ -17,6 +17,13 @@
 # A trigger saves a snapshot under SNAP_DIR and logs one summary line.
 # Recoveries are limited by COOLDOWN_S and MAX_PER_HOUR.
 #
+# A full recovery reloads the firmware, and the pairwise keys mac80211 puts
+# back start over at hardware TX PN 0. A client that stays associated drops
+# our unicast data as replays until it reassociates, which can take hours.
+# So REKEY_DELAY_S after a recovery, every STA on every AP interface of the
+# phy that was associated before the recovery is deauthenticated, which
+# forces a fresh PTK.
+#
 # mt76 does not report the PS state of mt7996 stations to mac80211 (the
 # firmware handles AP power save), so a dozing STA is told apart from a stuck
 # one by its uplink: a dozing STA does not keep sending for AWAKE_STREAK
@@ -24,6 +31,7 @@
 
 PHY=phy0
 BAND0_IFACES=""		# empty: every ${PHY}.0-* interface (radio0 = 2.4 GHz)
+AP_IFACES=""		# empty: every ${PHY}.* interface (all bands)
 INTERVAL=10
 FLAT_S=30
 FROZEN_SAMPLES=3
@@ -34,6 +42,8 @@ COOLDOWN_S=180
 MAX_PER_HOUR=4
 BOOT_GRACE_S=180
 RECOVERY_GRACE_S=60
+REKEY_AFTER_RECOVERY=1
+REKEY_DELAY_S=30	# within RECOVERY_GRACE_S; the firmware reload takes ~13 s
 ENFORCE_VOW_ATF_OFF=1
 DRY_RUN=0
 SNAP_DIR=/tmp/mt76-stall
@@ -63,6 +73,14 @@ band0_ifaces() {
 		echo "$BAND0_IFACES"
 	else
 		(cd /sys/class/net 2>/dev/null && ls -d "$PHY".0-* 2>/dev/null)
+	fi
+}
+
+ap_ifaces() {
+	if [ -n "$AP_IFACES" ]; then
+		echo "$AP_IFACES"
+	else
+		(cd /sys/class/net 2>/dev/null && ls -d "$PHY".* 2>/dev/null)
 	fi
 }
 
@@ -226,6 +244,44 @@ recover() {
 	return 0
 }
 
+# STAs of $1 connected for at least $2 seconds
+old_stations() {
+	iw dev "$1" station dump 2>/dev/null | awk -v min="$2" '
+		$1 == "Station" { m = $2 }
+		$1 == "connected" && $2 == "time:" && $3 + 0 >= min + 0 { print m }'
+}
+
+# Deauthenticate every STA that was associated before our last recovery,
+# so that it gets a fresh PTK (see the header).
+rekey_stations() {
+	[ "$REKEY_AFTER_RECOVERY" = 1 ] || return 0
+	# 1 s of slack for the whole-second uptime and connected time
+	min=$(($(uptime_s) - last_rec - 1))
+	n=0
+	failed=0
+	list=""
+	for i in $(ap_ifaces); do
+		for m in $(old_stations "$i" "$min"); do
+			list="$list $i/$m"
+			if [ "$DRY_RUN" = 1 ]; then
+				n=$((n + 1))
+			elif ubus call "hostapd.$i" del_client \
+			    "{\"addr\":\"$m\",\"reason\":2,\"deauth\":true,\"ban_time\":0}" \
+			    > /dev/null 2>&1; then
+				n=$((n + 1))
+			else
+				failed=$((failed + 1))
+			fi
+		done
+	done
+	[ -n "$list" ] || return 0
+	if [ "$DRY_RUN" = 1 ]; then
+		log "DRY_RUN would deauthenticate $n STAs associated before the recovery:$list"
+	else
+		log "deauthenticated $n STAs associated before the recovery (failed $failed), for a fresh PTK:$list"
+	fi
+}
+
 enforce_vow_atf() {
 	[ "$ENFORCE_VOW_ATF_OFF" = 1 ] || return 0
 	[ "$(cat "$MT/vow_atf" 2>/dev/null)" = 1 ] || return 0
@@ -278,7 +334,13 @@ main() {
 		evaluate
 		[ -n "$reason" ] || continue
 		if recover; then
-			nap "$RECOVERY_GRACE_S"
+			rest=$RECOVERY_GRACE_S
+			if [ "$REKEY_AFTER_RECOVERY" = 1 ]; then
+				nap "$REKEY_DELAY_S"
+				rekey_stations
+				rest=$((RECOVERY_GRACE_S - REKEY_DELAY_S))
+			fi
+			[ "$rest" -gt 0 ] && nap "$rest"
 			# keep prev_att: the next sample compares against the stall
 			: > "$QSTATE"
 			: > "$RXSTATE"
