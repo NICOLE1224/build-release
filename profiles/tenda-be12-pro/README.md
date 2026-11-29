@@ -13,6 +13,8 @@ official X-WRT release tag and installing its matching feeds.
   policy, and rejects configuration drift.
 - `write-provenance.sh` records the exact source and feed commits used by a
   build.
+- `router/` holds scripts that are installed on the router by hand. The build
+  does not include them.
 
 The seed disables the unused `audio-support` feature gate. This keeps
 `ALL_KMODS` from selecting audio modules which pull in USB support. USB core
@@ -74,3 +76,9 @@ microcontroller.
 The patches also change shared WED and mt76 reset code used by other
 platforms. Treat this firmware as a test build. The workflow on this branch
 uploads it as an Actions artifact and does not publish a release.
+
+On this firmware, 2.4 GHz unicast TX can stop inside the MT7992 firmware
+until the firmware is reloaded (openwrt/mt76#1195).
+`router/mt76-stall-watchdog/` is a stopgap service for the router. It detects
+the stall and runs a full Wi-Fi recovery. It does not fix the cause; see its
+README.

@@ -1,0 +1,272 @@
+#!/bin/sh
+# mt76-stall-watchdog - recover a wedged MT7992 2.4 GHz (band0) TX scheduler.
+#
+# On the BE12 Pro test firmware, band0 unicast TX can stop inside the WM
+# firmware: frames stay in the PLE AC queues and the band0 MIB "Tx attempts"
+# counter freezes until the firmware is reloaded. This loop detects that state
+# and triggers a full recovery ("0,8" on sys_recovery). It also keeps vow_atf
+# at 0, because driver init and every full recovery set it back to 1.
+#
+# Every rule needs band0 "Tx attempts" unchanged for at least FLAT_S seconds:
+#   A  an awake band0 STA (inactive time <= AWAKE_MS, no PS_STA flag) has a
+#      PLE queue with packets > 0 whose head fid stayed the same for
+#      FROZEN_SAMPLES samples
+#   B  "Tx attempts" unchanged for FLAT_LONG_S and >= MANY_STAS band0 STAs
+#      have such a frozen queue, awake or not
+#   C  >= STORM_STAS distinct band0 STAs failed a 4-way or group key
+#      handshake within STORM_WINDOW_S
+# A trigger saves a snapshot under SNAP_DIR and logs one summary line.
+# Recoveries are limited by COOLDOWN_S and MAX_PER_HOUR.
+
+PHY=phy0
+BAND0_IFACES=""		# empty: every ${PHY}.0-* interface (radio0 = 2.4 GHz)
+INTERVAL=10
+FLAT_S=30
+FLAT_LONG_S=120
+FROZEN_SAMPLES=3
+AWAKE_MS=10000
+MANY_STAS=3
+STORM_WINDOW_S=120
+STORM_STAS=3
+COOLDOWN_S=180
+MAX_PER_HOUR=4
+BOOT_GRACE_S=180
+RECOVERY_GRACE_S=60
+ENFORCE_VOW_ATF_OFF=1
+DRY_RUN=0
+SNAP_DIR=/tmp/mt76-stall
+SNAP_KEEP=10
+RUN=/tmp/mt76-stall-watchdog
+
+CONF=${MT76_WD_CONF:-/etc/mt76-stall-watchdog.conf}
+[ -r "$CONF" ] && . "$CONF"
+
+DBG=${MT76_WD_DBG:-/sys/kernel/debug/ieee80211/$PHY}
+MT=$DBG/mt76
+QSTATE=$RUN/queues	# "mac ac head count packets", one line per non-empty queue
+STAS=$RUN/stations	# "mac inactive_ms iface"
+HIST=$RUN/recoveries	# uptime of each recovery
+
+log() {
+	logger -t mt76-stall -p daemon.notice -- "$*"
+}
+
+uptime_s() {
+	cut -d. -f1 /proc/uptime
+}
+
+band0_ifaces() {
+	if [ -n "$BAND0_IFACES" ]; then
+		echo "$BAND0_IFACES"
+	else
+		(cd /sys/class/net 2>/dev/null && ls -d "$PHY".0-* 2>/dev/null)
+	fi
+}
+
+# tx_stats prints band0 first
+band0_attempts() {
+	awk '$1 == "Tx" && $2 == "attempts:" { print $3; exit }' \
+		"$MT/tx_stats" 2>/dev/null
+}
+
+read_stations() {
+	for i in $(band0_ifaces); do
+		iw dev "$i" station dump 2>/dev/null | awk -v i="$i" '
+			$1 == "Station" { m = $2 }
+			$1 == "inactive" && $2 == "time:" { print m, $3, i }'
+	done
+}
+
+# Merge the per-STA PLE queues of hw-queues with the previous sample.
+# Input lines look like:
+#   STA 0c:cd:b4:90:43:0a wcid 12 AC01: tail/head fid 0x0abc/0x0def, packets 22
+sample_queues() {
+	awk -v prev="$QSTATE" -v stas="$STAS" '
+		BEGIN {
+			while ((getline l < prev) > 0) {
+				split(l, f, " ")
+				ph[f[1] " " f[2]] = f[3]
+				pc[f[1] " " f[2]] = f[4]
+			}
+			while ((getline l < stas) > 0) {
+				split(l, f, " ")
+				band0[f[1]] = 1
+			}
+		}
+		$1 == "STA" && ($2 in band0) && $9 == "packets" && $10 + 0 > 0 {
+			ac = $5
+			sub(/:$/, "", ac)
+			n = split($8, h, "/")
+			head = h[n]
+			sub(/,$/, "", head)
+			k = $2 " " ac
+			c = (k in ph && ph[k] == head) ? pc[k] + 1 : 1
+			print k, head, c, $10 + 0
+		}' "$MT/hw-queues" 2>/dev/null
+}
+
+sta_in_ps() {
+	grep -qw PS_STA "$DBG/netdev:$2/stations/$1/flags" 2>/dev/null
+}
+
+# Distinct band0 STAs that failed a handshake within STORM_WINDOW_S.
+storm_count() {
+	logread -t -l 400 2>/dev/null | awk -v now="$(date +%s)" \
+		-v w="$STORM_WINDOW_S" -v ifs="$(band0_ifaces)" '
+		BEGIN {
+			n = split(ifs, a, " ")
+			for (i = 1; i <= n; i++)
+				want[a[i] ":"] = 1
+		}
+		/deauthenticated due to local deauth request|group key handshake failed/ {
+			ts = $6
+			gsub(/[][]/, "", ts)
+			if (now - int(ts) > w)
+				next
+			for (i = 7; i < NF - 1; i++)
+				if (($i in want) && $(i + 1) == "STA") {
+					print $(i + 2)
+					break
+				}
+		}' | sort -u | wc -l
+}
+
+# Sets $reason (A, B, C or empty) and $detail.
+evaluate() {
+	reason=""
+	detail=""
+	frozen_n=0
+	frozen_list=""
+	awake_list=""
+	for m in $(awk -v n="$FROZEN_SAMPLES" '$4 >= n { print $1 }' \
+			"$QSTATE" 2>/dev/null | sort -u); do
+		frozen_n=$((frozen_n + 1))
+		frozen_list="$frozen_list $m"
+		line=$(awk -v m="$m" '$1 == m { print $2, $3; exit }' "$STAS")
+		[ -n "$line" ] || continue
+		inact=${line%% *}
+		ifc=${line#* }
+		if [ "$inact" -le "$AWAKE_MS" ] && ! sta_in_ps "$m" "$ifc"; then
+			awake_list="$awake_list $m"
+		fi
+	done
+	storm=$(storm_count)
+	detail="attempts=$att flat=${flat_s}s frozen=$frozen_n storm=$storm"
+	if [ -n "$awake_list" ]; then
+		reason=A
+		detail="$detail awake_frozen:$awake_list"
+	elif [ "$flat_s" -ge "$FLAT_LONG_S" ] && [ "$frozen_n" -ge "$MANY_STAS" ]; then
+		reason=B
+		detail="$detail frozen:$frozen_list"
+	elif [ "$storm" -ge "$STORM_STAS" ]; then
+		reason=C
+	fi
+}
+
+snapshot() {
+	dir="$SNAP_DIR/$(date +%Y%m%d-%H%M%S)-$1"
+	mkdir -p "$dir" || return
+	cat "$MT/tx_stats" > "$dir/tx_stats" 2>&1
+	cat "$MT/hw-queues" > "$dir/hw-queues" 2>&1
+	cat "$MT/sys_recovery" > "$dir/sys_recovery" 2>&1
+	for i in $(band0_ifaces); do
+		iw dev "$i" station dump
+	done > "$dir/stations" 2>&1
+	cp "$QSTATE" "$dir/queue-state" 2>/dev/null
+	[ -r /sys/kernel/debug/wed0/txinfo ] &&
+		cat /sys/kernel/debug/wed0/txinfo > "$dir/wed0-txinfo" 2>&1
+	logread -l 300 > "$dir/logread" 2>&1
+	ls -1d "$SNAP_DIR"/*/ 2>/dev/null | sort -r |
+		awk -v k="$SNAP_KEEP" 'NR > k' | xargs -r rm -rf
+}
+
+# Returns 0 when a recovery (or a DRY_RUN stand-in) was done.
+recover() {
+	up=$(uptime_s)
+	if [ -n "$last_rec" ] && [ $((up - last_rec)) -lt "$COOLDOWN_S" ]; then
+		[ "$suppressed" = 1 ] ||
+			log "stall ($reason) within ${COOLDOWN_S}s cooldown, waiting: $detail"
+		suppressed=1
+		return 1
+	fi
+	n=$(awk -v up="$up" '$1 > up - 3600' "$HIST" 2>/dev/null | wc -l)
+	if [ "$n" -ge "$MAX_PER_HOUR" ]; then
+		if [ "$suppressed" != 1 ]; then
+			snapshot "$reason-limited"
+			log "stall ($reason), $n recoveries in the last hour, not recovering: $detail"
+		fi
+		suppressed=1
+		return 1
+	fi
+	snapshot "$reason"
+	last_rec=$up
+	suppressed=0
+	if [ "$DRY_RUN" = 1 ]; then
+		log "DRY_RUN stall ($reason), would trigger full recovery: $detail"
+		return 0
+	fi
+	log "band0 TX stall ($reason), triggering full recovery: $detail"
+	echo "$up" >> "$HIST"
+	echo 0,8 > "$MT/sys_recovery"
+	verify=1
+	return 0
+}
+
+enforce_vow_atf() {
+	[ "$ENFORCE_VOW_ATF_OFF" = 1 ] || return 0
+	[ "$(cat "$MT/vow_atf" 2>/dev/null)" = 1 ] || return 0
+	echo 0 > "$MT/vow_atf" 2>/dev/null &&
+		log "vow_atf was 1 (driver init or full recovery), set it to 0"
+}
+
+nap() {
+	sleep "$1" &
+	wait $!
+}
+
+main() {
+	mkdir -p "$RUN" || exit 1
+	: > "$QSTATE"
+	trap 'kill $! 2>/dev/null; exit 0' INT TERM
+	log "started: interval=${INTERVAL}s flat=${FLAT_S}s dry_run=$DRY_RUN vow_atf_off=$ENFORCE_VOW_ATF_OFF"
+
+	up=$(uptime_s)
+	[ "$up" -lt "$BOOT_GRACE_S" ] && nap $((BOOT_GRACE_S - up))
+
+	prev_att=""
+	flat_s=0
+	last_rec=""
+	suppressed=0
+	verify=0
+	while :; do
+		nap "$INTERVAL"
+		[ -d "$MT" ] || continue
+		enforce_vow_atf
+		att=$(band0_attempts)
+		[ -n "$att" ] || continue
+		if [ "$att" = "$prev_att" ]; then
+			flat_s=$((flat_s + INTERVAL))
+		else
+			if [ "$verify" = 1 ] && [ -n "$prev_att" ]; then
+				log "band0 TX resumed after recovery (attempts $prev_att -> $att)"
+				verify=0
+			fi
+			flat_s=0
+			suppressed=0
+		fi
+		prev_att=$att
+		read_stations > "$STAS"
+		sample_queues > "$QSTATE.new" && mv "$QSTATE.new" "$QSTATE"
+		[ "$flat_s" -ge "$FLAT_S" ] || continue
+		evaluate
+		[ -n "$reason" ] || continue
+		if recover; then
+			nap "$RECOVERY_GRACE_S"
+			: > "$QSTATE"
+			prev_att=""
+			flat_s=0
+		fi
+	done
+}
+
+[ -n "$MT76_WD_LIB" ] || main "$@"
