@@ -7,25 +7,27 @@
 # and triggers a full recovery ("0,8" on sys_recovery). It also keeps vow_atf
 # at 0, because driver init and every full recovery set it back to 1.
 #
-# Every rule needs band0 "Tx attempts" unchanged for at least FLAT_S seconds:
-#   A  an awake band0 STA (inactive time <= AWAKE_MS, no PS_STA flag) has a
-#      PLE queue with packets > 0 whose head fid stayed the same for
-#      FROZEN_SAMPLES samples
-#   B  "Tx attempts" unchanged for FLAT_LONG_S and >= MANY_STAS band0 STAs
-#      have such a frozen queue, awake or not
+# Both rules need band0 "Tx attempts" unchanged for at least FLAT_S seconds:
+#   A  a band0 STA that is still sending to us (its rx packets grew in each
+#      of the last AWAKE_STREAK intervals) has a PLE queue with packets > 0
+#      whose head fid stayed the same for FROZEN_SAMPLES samples
 #   C  >= STORM_STAS distinct band0 STAs failed a 4-way or group key
-#      handshake within STORM_WINDOW_S
+#      handshake within STORM_WINDOW_S, not counting the RECOVERY_GRACE_S
+#      after our own last recovery
 # A trigger saves a snapshot under SNAP_DIR and logs one summary line.
 # Recoveries are limited by COOLDOWN_S and MAX_PER_HOUR.
+#
+# mt76 does not report the PS state of mt7996 stations to mac80211 (the
+# firmware handles AP power save), so a dozing STA is told apart from a stuck
+# one by its uplink: a dozing STA does not keep sending for AWAKE_STREAK
+# intervals while its downlink sits in PLE.
 
 PHY=phy0
 BAND0_IFACES=""		# empty: every ${PHY}.0-* interface (radio0 = 2.4 GHz)
 INTERVAL=10
 FLAT_S=30
-FLAT_LONG_S=120
 FROZEN_SAMPLES=3
-AWAKE_MS=10000
-MANY_STAS=3
+AWAKE_STREAK=2
 STORM_WINDOW_S=120
 STORM_STAS=3
 COOLDOWN_S=180
@@ -43,8 +45,9 @@ CONF=${MT76_WD_CONF:-/etc/mt76-stall-watchdog.conf}
 
 DBG=${MT76_WD_DBG:-/sys/kernel/debug/ieee80211/$PHY}
 MT=$DBG/mt76
-QSTATE=$RUN/queues	# "mac ac head count packets", one line per non-empty queue
-STAS=$RUN/stations	# "mac inactive_ms iface"
+QSTATE=$RUN/queues	# "mac wcid ac head count packets", one line per non-empty queue
+STAS=$RUN/stations	# "mac rx_packets iface"
+RXSTATE=$RUN/rx		# "mac rx_packets streak"
 HIST=$RUN/recoveries	# uptime of each recovery
 
 log() {
@@ -73,20 +76,38 @@ read_stations() {
 	for i in $(band0_ifaces); do
 		iw dev "$i" station dump 2>/dev/null | awk -v i="$i" '
 			$1 == "Station" { m = $2 }
-			$1 == "inactive" && $2 == "time:" { print m, $3, i }'
+			$1 == "rx" && $2 == "packets:" { print m, $3, i }'
 	done
+}
+
+# streak = consecutive samples in which the rx packets of a STA grew
+update_rx() {
+	awk -v prev="$RXSTATE" '
+		BEGIN {
+			while ((getline l < prev) > 0) {
+				split(l, f, " ")
+				pr[f[1]] = f[2]
+				ps[f[1]] = f[3]
+			}
+		}
+		{
+			s = ($1 in pr && $2 + 0 > pr[$1] + 0) ? ps[$1] + 1 : 0
+			print $1, $2, s
+		}' "$STAS"
 }
 
 # Merge the per-STA PLE queues of hw-queues with the previous sample.
 # Input lines look like:
 #   STA 0c:cd:b4:90:43:0a wcid 12 AC01: tail/head fid 0x0abc/0x0def, packets 22
+# The key includes the wcid, since an MLD prints one line per link.
 sample_queues() {
 	awk -v prev="$QSTATE" -v stas="$STAS" '
 		BEGIN {
 			while ((getline l < prev) > 0) {
 				split(l, f, " ")
-				ph[f[1] " " f[2]] = f[3]
-				pc[f[1] " " f[2]] = f[4]
+				k = f[1] " " f[2] " " f[3]
+				ph[k] = f[4]
+				pc[k] = f[5]
 			}
 			while ((getline l < stas) > 0) {
 				split(l, f, " ")
@@ -99,20 +120,22 @@ sample_queues() {
 			n = split($8, h, "/")
 			head = h[n]
 			sub(/,$/, "", head)
-			k = $2 " " ac
+			k = $2 " " $4 " " ac
 			c = (k in ph && ph[k] == head) ? pc[k] + 1 : 1
 			print k, head, c, $10 + 0
 		}' "$MT/hw-queues" 2>/dev/null
 }
 
-sta_in_ps() {
-	grep -qw PS_STA "$DBG/netdev:$2/stations/$1/flags" 2>/dev/null
-}
-
-# Distinct band0 STAs that failed a handshake within STORM_WINDOW_S.
+# Distinct band0 STAs that failed a handshake within STORM_WINDOW_S,
+# ignoring the reconnects right after our own last recovery.
 storm_count() {
-	logread -t -l 400 2>/dev/null | awk -v now="$(date +%s)" \
-		-v w="$STORM_WINDOW_S" -v ifs="$(band0_ifaces)" '
+	since=$(($(date +%s) - STORM_WINDOW_S))
+	if [ -n "$last_rec_epoch" ] &&
+	   [ $((last_rec_epoch + RECOVERY_GRACE_S)) -gt "$since" ]; then
+		since=$((last_rec_epoch + RECOVERY_GRACE_S))
+	fi
+	logread -t -l 400 2>/dev/null | awk -v since="$since" \
+		-v ifs="$(band0_ifaces)" '
 		BEGIN {
 			n = split(ifs, a, " ")
 			for (i = 1; i <= n; i++)
@@ -121,7 +144,7 @@ storm_count() {
 		/deauthenticated due to local deauth request|group key handshake failed/ {
 			ts = $6
 			gsub(/[][]/, "", ts)
-			if (now - int(ts) > w)
+			if (int(ts) <= since)
 				next
 			for (i = 7; i < NF - 1; i++)
 				if (($i in want) && $(i + 1) == "STA") {
@@ -131,33 +154,22 @@ storm_count() {
 		}' | sort -u | wc -l
 }
 
-# Sets $reason (A, B, C or empty) and $detail.
+# Sets $reason (A, C or empty) and $detail.
 evaluate() {
 	reason=""
-	detail=""
-	frozen_n=0
-	frozen_list=""
+	frozen=$(awk -v n="$FROZEN_SAMPLES" '$5 >= n { print $1 }' \
+		"$QSTATE" 2>/dev/null | sort -u)
+	frozen_n=$(echo "$frozen" | grep -c .)
 	awake_list=""
-	for m in $(awk -v n="$FROZEN_SAMPLES" '$4 >= n { print $1 }' \
-			"$QSTATE" 2>/dev/null | sort -u); do
-		frozen_n=$((frozen_n + 1))
-		frozen_list="$frozen_list $m"
-		line=$(awk -v m="$m" '$1 == m { print $2, $3; exit }' "$STAS")
-		[ -n "$line" ] || continue
-		inact=${line%% *}
-		ifc=${line#* }
-		if [ "$inact" -le "$AWAKE_MS" ] && ! sta_in_ps "$m" "$ifc"; then
-			awake_list="$awake_list $m"
-		fi
+	for m in $frozen; do
+		s=$(awk -v m="$m" '$1 == m { print $3; exit }' "$RXSTATE" 2>/dev/null)
+		[ "${s:-0}" -ge "$AWAKE_STREAK" ] && awake_list="$awake_list $m"
 	done
 	storm=$(storm_count)
 	detail="attempts=$att flat=${flat_s}s frozen=$frozen_n storm=$storm"
 	if [ -n "$awake_list" ]; then
 		reason=A
 		detail="$detail awake_frozen:$awake_list"
-	elif [ "$flat_s" -ge "$FLAT_LONG_S" ] && [ "$frozen_n" -ge "$MANY_STAS" ]; then
-		reason=B
-		detail="$detail frozen:$frozen_list"
 	elif [ "$storm" -ge "$STORM_STAS" ]; then
 		reason=C
 	fi
@@ -173,6 +185,7 @@ snapshot() {
 		iw dev "$i" station dump
 	done > "$dir/stations" 2>&1
 	cp "$QSTATE" "$dir/queue-state" 2>/dev/null
+	cp "$RXSTATE" "$dir/rx-state" 2>/dev/null
 	[ -r /sys/kernel/debug/wed0/txinfo ] &&
 		cat /sys/kernel/debug/wed0/txinfo > "$dir/wed0-txinfo" 2>&1
 	logread -l 300 > "$dir/logread" 2>&1
@@ -200,6 +213,7 @@ recover() {
 	fi
 	snapshot "$reason"
 	last_rec=$up
+	last_rec_epoch=$(date +%s)
 	suppressed=0
 	if [ "$DRY_RUN" = 1 ]; then
 		log "DRY_RUN stall ($reason), would trigger full recovery: $detail"
@@ -227,6 +241,7 @@ nap() {
 main() {
 	mkdir -p "$RUN" || exit 1
 	: > "$QSTATE"
+	: > "$RXSTATE"
 	trap 'kill $! 2>/dev/null; exit 0' INT TERM
 	log "started: interval=${INTERVAL}s flat=${FLAT_S}s dry_run=$DRY_RUN vow_atf_off=$ENFORCE_VOW_ATF_OFF"
 
@@ -236,6 +251,7 @@ main() {
 	prev_att=""
 	flat_s=0
 	last_rec=""
+	last_rec_epoch=""
 	suppressed=0
 	verify=0
 	while :; do
@@ -256,14 +272,16 @@ main() {
 		fi
 		prev_att=$att
 		read_stations > "$STAS"
+		update_rx > "$RXSTATE.new" && mv "$RXSTATE.new" "$RXSTATE"
 		sample_queues > "$QSTATE.new" && mv "$QSTATE.new" "$QSTATE"
 		[ "$flat_s" -ge "$FLAT_S" ] || continue
 		evaluate
 		[ -n "$reason" ] || continue
 		if recover; then
 			nap "$RECOVERY_GRACE_S"
+			# keep prev_att: the next sample compares against the stall
 			: > "$QSTATE"
-			prev_att=""
+			: > "$RXSTATE"
 			flat_s=0
 		fi
 	done

@@ -15,15 +15,22 @@ Every `INTERVAL` (10 s) it reads `mt76/tx_stats`, `mt76/hw-queues` and
 `iw station dump` of the band0 interfaces. A stall needs band0 `Tx attempts`
 unchanged for `FLAT_S` (30 s) plus one of:
 
-- **A**: an awake band0 STA has a non-empty PLE queue whose head fid has not
-  moved for `FROZEN_SAMPLES` (3) samples. Awake means inactive time
-  <= `AWAKE_MS` (10 s) and no `PS_STA` flag, since `AP_LINK_PS` legitimately
-  parks the frames of a dozing STA in PLE.
-- **B**: `Tx attempts` unchanged for `FLAT_LONG_S` (120 s) and at least
-  `MANY_STAS` (3) band0 STAs have such a frozen queue.
+- **A**: a band0 STA that is still sending has a non-empty PLE queue whose
+  head fid has not moved for `FROZEN_SAMPLES` (3) samples. Still sending
+  means its `rx packets` grew in each of the last `AWAKE_STREAK` (2)
+  intervals. A dozing STA also keeps frames in PLE, and mt76 never reports
+  the PS state of an mt7996 station to mac80211 (no `PS_STA` flag), so the
+  uplink is what separates a stuck STA from a dozing one. Silent STAs with
+  frozen queues never trigger on their own.
 - **C**: at least `STORM_STAS` (3) distinct band0 STAs failed a 4-way or group
   key handshake within `STORM_WINDOW_S` (120 s). This covers the case where
-  hostapd has already dropped the stuck STAs.
+  hostapd has already dropped the stuck STAs. Failures within
+  `RECOVERY_GRACE_S` (60 s) after the watchdog's own recovery are ignored.
+
+The queue key includes the wcid, so the two links of an MLD do not overwrite
+each other. Band membership is still decided by MAC address, so the 5 GHz
+link of an MLD client of a 2.4 GHz BSS would be counted too; the device runs
+no MLO.
 
 On a trigger it saves a snapshot to `/tmp/mt76-stall/<time>-<rule>/` (the
 last 10 are kept), logs one line with tag `mt76-stall`, and writes `0,8` to
@@ -40,9 +47,12 @@ calls; that needs a driver patch.
 - `0,8` reloads the whole MT7992 firmware, so 5 GHz also drops for about
   13 s. It goes through the debugfs WDT path (`recovery.state |= WDT_MASK`),
   which logs "indicated firmware crash" and counts as a WA reset.
-- Rule A can misfire if a STA keeps sending uplink frames but ignores its
-  buffered downlink while band0 has no A-MPDU traffic. The rate limits bound
-  the cost, and the snapshots show what fired.
+- Rule A can misfire if a STA keeps sending uplink frames for 20 s while its
+  buffered downlink stays parked and band0 has no A-MPDU traffic. The rate
+  limits bound the cost, and the snapshots show what fired.
+- With the TV active, the stall came back every 6 to 10 minutes on
+  2026-11-29, so the hourly limit was reached after 4 recoveries. A recovery
+  bounds an outage; it does not prevent the next one.
 - `tx_stats` takes `mt76.mutex` and reads the MIB registers; once every 10 s
   is negligible. One cycle took about 30 ms on the device.
 

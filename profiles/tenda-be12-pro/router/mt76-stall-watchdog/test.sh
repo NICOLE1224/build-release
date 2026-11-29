@@ -5,7 +5,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$HERE/.t
 rm -rf "$T"
-mkdir -p "$T/dbg/mt76" "$T/dbg/netdev:phy0.0-ap1/stations/aa:aa:aa:aa:aa:03"
+mkdir -p "$T/dbg/mt76"
 trap 'rm -rf "$T"' EXIT
 
 cat > "$T/conf" <<EOF
@@ -50,21 +50,26 @@ Tx attempts:  9137284 (MPDUs)
 EOF
 check "band0 attempts parse" 187682 "$(band0_attempts)"
 
-cat > "$T/iw-ap1" <<'EOF'
+# STA 01 keeps sending (rx grows), 02 and 04 are silent, 03 sends one frame
+stations() {	# rx packets of 01 and 03
+	cat > "$T/iw-ap1" <<EOF
 Station aa:aa:aa:aa:aa:01 (on phy0.0-ap1)
 	inactive time:	500 ms
-	rx packets:	100
+	rx bytes:	9000
+	rx packets:	$1
+	tx packets:	50
 Station aa:aa:aa:aa:aa:02 (on phy0.0-ap1)
 	inactive time:	60000 ms
+	rx packets:	7
 Station aa:aa:aa:aa:aa:03 (on phy0.0-ap1)
-	inactive time:	200 ms
+	inactive time:	0 ms
+	rx packets:	$2
 Station aa:aa:aa:aa:aa:04 (on phy0.0-ap1)
 	inactive time:	90000 ms
+	rx packets:	8
 EOF
-read_stations > "$STAS"
-check "stations parsed" 4 "$(wc -l < "$STAS" | tr -d ' ')"
-
-hwq() {	# head fid for STA 01
+}
+hwq() {	# head fid of STA 01
 	cat > "$MT/hw-queues" <<EOF
 PLE page info:
 	free pages 0x0ffc, free for all 0x0000, head/tail 0x0306/0x0c8e
@@ -75,40 +80,49 @@ PLE non-empty queue info:
 	STA aa:aa:aa:aa:aa:03 wcid 14 AC00: tail/head fid 0x0333/0x0444, packets 1
 	STA aa:aa:aa:aa:aa:04 wcid 15 AC02: tail/head fid 0x0555/0x0666, packets 5
 	STA aa:aa:aa:aa:aa:04 wcid 15 AC03: tail/head fid 0x0777/0x0888, packets 0
+	STA aa:aa:aa:aa:aa:04 wcid 40 AC02: tail/head fid 0x0123/$2, packets 4
 	STA bb:bb:bb:bb:bb:01 wcid 20 AC02: tail/head fid 0x0999/0x0aaa, packets 9
 PSE non-empty queue info:
 EOF
 }
-: > "$QSTATE"
-for i in 1 2 3; do
-	hwq 0x0def
+cycle() {	# rx01 rx03 head01 head04link2
+	stations "$1" "$2"
+	hwq "$3" "$4"
+	read_stations > "$STAS"
+	update_rx > "$RXSTATE.new" && mv "$RXSTATE.new" "$RXSTATE"
 	sample_queues > "$QSTATE.new" && mv "$QSTATE.new" "$QSTATE"
-done
+}
+: > "$QSTATE"
+: > "$RXSTATE"
+cycle 100 50 0x0def 0x0010
+cycle 110 51 0x0def 0x0011
+cycle 125 51 0x0def 0x0012
+check "stations parsed" 4 "$(wc -l < "$STAS" | tr -d ' ')"
+check "rx streak of a sending STA" 2 \
+	"$(awk '$1 == "aa:aa:aa:aa:aa:01" { print $3 }' "$RXSTATE")"
+check "rx streak of a one-frame STA" 0 \
+	"$(awk '$1 == "aa:aa:aa:aa:aa:03" { print $3 }' "$RXSTATE")"
 check "frozen count after 3 samples" 3 \
-	"$(awk '$1 == "aa:aa:aa:aa:aa:01" { print $4 }' "$QSTATE")"
+	"$(awk '$1 == "aa:aa:aa:aa:aa:01" { print $5 }' "$QSTATE")"
 check "5 GHz STA ignored" 0 "$(grep -c bb:bb "$QSTATE")"
 check "empty queue ignored" 0 "$(grep -c 'AC03' "$QSTATE")"
+check "same MAC on two wcids kept apart" 1 \
+	"$(awk '$1 == "aa:aa:aa:aa:aa:04" && $2 == 40 { print $5 }' "$QSTATE")"
 
-# rule A: STA 01 awake and frozen; STA 03 is awake but flagged PS_STA
-echo "AUTH ASSOC PS_STA AUTHORIZED" > "$T/dbg/netdev:phy0.0-ap1/stations/aa:aa:aa:aa:aa:03/flags"
-att=187682 flat_s=30
+# rule A: STA 01 sends and is frozen; 02/03/04 are frozen but not sending
+att=187682 flat_s=30 last_rec_epoch=""
 evaluate
 check "rule A fires" A "$reason"
-case $detail in *aa:aa:aa:aa:aa:03*) r=listed ;; *) r=excluded ;; esac
-check "PS_STA station excluded from awake list" excluded "$r"
+case $detail in *aa:aa:aa:aa:aa:0[234]*) r=listed ;; *) r=excluded ;; esac
+check "STAs without an uplink streak are not awake" excluded "$r"
 
-# head moves: STA 01 no longer frozen
-hwq 0x0df0
-sample_queues > "$QSTATE.new" && mv "$QSTATE.new" "$QSTATE"
+# head of STA 01 moves: no rule fires, although three STAs stay frozen
+cycle 140 52 0x0df0 0x0013
 check "count resets when head moves" 1 \
-	"$(awk '$1 == "aa:aa:aa:aa:aa:01" { print $4 }' "$QSTATE")"
+	"$(awk '$1 == "aa:aa:aa:aa:aa:01" { print $5 }' "$QSTATE")"
+flat_s=300
 evaluate
-check "no rule A after head moved (02,03,04 frozen, flat 30s)" "" "$reason"
-
-# rule B: three frozen STAs, none awake and usable, flat long
-flat_s=120
-evaluate
-check "rule B fires at flat 120s" B "$reason"
+check "silent frozen STAs alone never trigger" "" "$reason"
 
 # rule C: handshake storm of 3 distinct band0 STAs within the window
 : > "$QSTATE"
@@ -126,6 +140,9 @@ check "storm counts distinct recent band0 STAs" 2 "$(storm_count)"
 echo "Sun Nov 29 12:57:13 2026 [$now.500] daemon.info hostapd: phy0.0-ap0: STA cc:00:00:00:00:03 IEEE 802.11: deauthenticated due to local deauth request" >> "$LOGREAD_FILE"
 evaluate
 check "rule C fires with 3 STAs" C "$reason"
+last_rec_epoch=$((now - 30))
+check "storm ignores the grace after our own recovery" 0 "$(storm_count)"
+last_rec_epoch=""
 
 # recover: DRY_RUN snapshot, cooldown, hourly limit
 : > "$LOGS"
@@ -134,6 +151,7 @@ recover
 check "dry run returns success" 0 $?
 check "snapshot written" 1 "$(ls -1d "$SNAP_DIR"/*-C/ 2>/dev/null | wc -l | tr -d ' ')"
 check "dry run logged" 1 "$(grep -c '^DRY_RUN stall (C)' "$LOGS")"
+check "recovery epoch recorded" 1 "$([ -n "$last_rec_epoch" ] && echo 1)"
 UPTIME=10060
 recover
 check "cooldown blocks" 1 $?
