@@ -54,9 +54,9 @@ mosdns_state="$source_root/.build-profile/tenda-be12-pro/mosdns.env"
 	printf '\n[dropped_patches]\n'
 	printf 'hostapd %s sha256:%s\n' "$HOSTAPD_DROP_PATCH" "$HOSTAPD_DROP_PATCH_SHA256"
 	printf '\n[added_patches]\n'
-	printf 'source %s head %s\n' "$MT7987_WED_PR_URL" "$MT7987_WED_PR_HEAD"
 	printf 'mt76_base ptpt52/mt76 %s\n' "$MT7987_WED_MT76_VERSION"
-	for patch_file in "$profile_dir"/patches/kernel/*.patch "$profile_dir"/patches/mt76/*.patch; do
+	printf 'mt76_patch_dir %s\n' "$MT7987_WED_MT76_PATCH_DIR"
+	for patch_file in "$profile_dir"/patches/mt76/*.patch; do
 		printf '%s %s sha256:%s\n' \
 			"$(basename "$(dirname "$patch_file")")" \
 			"${patch_file##*/}" \

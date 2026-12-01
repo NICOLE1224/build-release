@@ -147,15 +147,18 @@ install_patch_files() {
 }
 
 install_mt7987_wed_patches() {
-	kernel_dir="$source_root/$MT7987_WED_KERNEL_PATCH_DIR"
 	mt76_dir="$source_root/package/kernel/mt76"
+	mt76_patch_dir="$source_root/$MT7987_WED_MT76_PATCH_DIR"
 
-	[ -d "$kernel_dir" ] ||
-		die "$kernel_dir is missing; re-check the MT7987 WED kernel patch"
+	[ -f "$source_root/$MT7987_WED_KERNEL_PATCH" ] ||
+		die "X-WRT lacks the MT7987 WED kernel patch; re-check the WED port"
+	[ -f "$mt76_patch_dir/$MT7987_WED_MT76_PORT_PATCH" ] ||
+		die "X-WRT lacks the MT7987 WED mt76 port; re-check the WED port"
+	grep -Fq "${MT7987_WED_MT76_PATCH_DIR##*/}" "$mt76_dir/Makefile" ||
+		die "mt76 no longer selects ${MT7987_WED_MT76_PATCH_DIR##*/}; re-check the WED port"
 	grep -Fqx "PKG_SOURCE_VERSION:=$MT7987_WED_MT76_VERSION" "$mt76_dir/Makefile" ||
 		die "mt76 is not $MT7987_WED_MT76_VERSION; re-adapt the MT7987 WED mt76 patches"
-	install_patch_files "$profile_dir/patches/kernel" "$kernel_dir"
-	install_patch_files "$profile_dir/patches/mt76" "$mt76_dir/patches"
+	install_patch_files "$profile_dir/patches/mt76" "$mt76_patch_dir"
 }
 
 [ -d "$source_root/feeds/packages/.git" ] || die "run feeds update before this script"

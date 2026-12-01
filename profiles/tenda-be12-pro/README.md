@@ -53,29 +53,26 @@ changed or missing patch fails preparation so that the removal is reviewed.
 
 ## MT7987 WED test patches
 
-This test branch adds MT7987 WED v3.1 and RRO support from the unmerged
-OpenWrt pull request #26802 (head `597f2085`). Without it, X-WRT handles the
-MT7987 WED like the MT7988 one and fails to attach it because there is no WO
-microcontroller.
+Since 26.10_b202612011010, X-WRT carries its own port of the MT7987 WED v3.1
+and RRO support from OpenWrt pull request #26802: the kernel patch
+`980-net-ethernet-mtk_wed-add-MT7987-WED-v3.1-support.patch` and mt76
+patches 110-114 in `package/kernel/mt76/patches-mediatek-6.18`, on
+ptpt52/mt76 `20261227`. This test branch adds local fixes on top of that port.
 
-- `patches/kernel/980-...` is the pull request's kernel patch, unchanged.
-  `prepare.sh` copies it into `target/linux/mediatek/patches-6.18`. X-WRT's
-  natflow patch 995 still applies after it, with fuzz.
-- `patches/mt76/110-...` to `114-...` are the pull request's mt76 patches,
-  rebased onto ptpt52/mt76 `20261107`, the version X-WRT uses. Only 110 needed
-  a change: in `mt76_wed_offload_enable()` it keeps ptpt52's non-blocking
-  `-EBUSY` return and applies only the token range change. `prepare.sh`
-  copies the patches into `package/kernel/mt76/patches`. It fails if X-WRT
-  moves to another mt76 version, so that the patches are adapted again.
-- `patches/mt76/115-...` is a local fix that is not part of the pull request.
-  An mtk_eth FE reset, such as one from the ADMA hang monitor, also resets
-  WDMA. If mt76 restarts WED before that reset finishes, WDMA is left
-  unprogrammed and Wi-Fi RX stops. The patch makes mt76 wait for the FE reset
-  and schedules a full Wi-Fi recovery when it misses it.
+- `patches/mt76/115-...` is not part of the port. An mtk_eth FE reset, such as
+  one from the ADMA hang monitor, also resets WDMA. If mt76 restarts WED
+  before that reset finishes, WDMA is left unprogrammed and Wi-Fi RX stops.
+  The patch makes mt76 wait for the FE reset and requests a full Wi-Fi
+  recovery when it misses it.
+- `prepare.sh` copies `patches/mt76` into
+  `package/kernel/mt76/patches-mediatek-6.18`, the directory X-WRT's mt76
+  package uses for mediatek on Linux 6.18. It fails if X-WRT no longer carries
+  the port or moves to another mt76 version, so that the fixes are adapted
+  again.
 
-The patches also change shared WED and mt76 reset code used by other
-platforms. Treat this firmware as a test build. The workflow on this branch
-uploads it as an Actions artifact and does not publish a release.
+The fix changes mt76 reset code that mt7915 shares. Treat this firmware as a
+test build. The workflow on this branch uploads it as an Actions artifact and
+does not publish a release.
 
 On this firmware, 2.4 GHz unicast TX can stop inside the MT7992 firmware
 until the firmware is reloaded (openwrt/mt76#1195).
