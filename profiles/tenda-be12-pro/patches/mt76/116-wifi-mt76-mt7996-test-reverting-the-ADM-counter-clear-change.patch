@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nico <44285514+NICOLE1224@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:25:34 +0800
+Subject: [PATCH] wifi: mt76: mt7996: test reverting "clear the ADM counters
+ only in the airtime poll"
+
+This reverts commit a4bc3dd95b6e22bc9ac491f48efc3034c657fc89.
+
+This revert is for testing only. Tested on a Tenda BE12 Pro (MT7987A +
+MT7992) with MT7992 firmware 20260720 and mt76 20261227, a new station
+cannot get its first frame out of the PLE. The EAPOL M1 stays at the
+head of the station's AC03 queue, and the 4-way handshake never
+completes. This happens every time to an HE client on 2.4 GHz. After a
+full recovery it happens to every new station.
+
+mt76 20261107 with the same firmware let the same client connect. The
+reverted commit is the change between the two that stopped the driver
+from clearing the WTBL ADM counters at init, vif link add, station link
+add and link removal. Restore those clears to test whether the firmware
+needs them before it schedules a new station.
+---
+ mt7996/init.c | 4 ++++
+ mt7996/main.c | 6 +++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/mt7996/init.c b/mt7996/init.c
+index c634fbc..eae4647 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -630,6 +630,10 @@ void mt7996_mac_init(struct mt7996_dev *dev)
+ 
+ 	mt76_clear(dev, MT_MDP_DCR2, MT_MDP_DCR2_RX_TRANS_SHORT);
+ 
++	for (i = 0; i < mt7996_wtbl_size(dev); i++)
++		mt7996_mac_wtbl_update(dev, i,
++				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
++
+ 	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
+ 		i = dev->mphy.leds.pin ? MT_LED_GPIO_MUX3 : MT_LED_GPIO_MUX2;
+ 		mt76_rmw_field(dev, i, MT_LED_GPIO_SEL_MASK, 4);
+diff --git a/mt7996/main.c b/mt7996/main.c
+index e11c1e5..5684254 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -490,6 +490,8 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 	mt76_wcid_init(&msta_link->wcid, band_idx);
+ 	msta_link->bip_valid = false;
+ 
++	mt7996_sta_link_airtime_clear(dev, msta_link);
++
+ 	if (vif->type != NL80211_IFTYPE_AP &&
+ 	    (!mlink->omac_idx || mlink->omac_idx > 3))
+ 		vif->offload_flags = 0;
+@@ -1465,7 +1467,7 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 
+ 	rcu_assign_pointer(msta->link[link_id], msta_link);
+ 
+-	memset(msta_link->airtime_ac, 0, sizeof(msta_link->airtime_ac));
++	mt7996_sta_link_airtime_clear(dev, msta_link);
+ 
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &msta_link->wcid);
+ 	mt76_wcid_init(&msta_link->wcid, phy->mt76->band_idx);
+@@ -1502,6 +1504,8 @@ void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
+ 	mt76_wcid_cleanup(&dev->mt76, &msta_link->wcid);
+ 
+ 	if (msta_link->wcid.link_valid) {
++		mt7996_sta_link_airtime_clear(dev, msta_link);
++
+ 		mt7996_sta_deflink_release(dev, sta, link_id);
+ 		msta_link->wcid.link_valid = false;
+ 		/* the firmware keeps the link pair of its last MLD setup */

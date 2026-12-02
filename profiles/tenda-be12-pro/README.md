@@ -64,6 +64,12 @@ ptpt52/mt76 `20261227`. This test branch adds local fixes on top of that port.
   before that reset finishes, WDMA is left unprogrammed and Wi-Fi RX stops.
   The patch makes mt76 wait for the FE reset and requests a full Wi-Fi
   recovery when it misses it.
+- `patches/mt76/116-...` is a test-only revert of mt76 commit `a4bc3dd9`.
+  That commit stopped the driver from clearing the WTBL ADM counters when a
+  station is added. With mt76 `20261227` and MT7992 firmware `20260720`, a new
+  station's first frame can stay at the head of its PLE queue, so the 4-way
+  handshake never completes. mt76 `20261107` with the same firmware did not
+  show this. The revert tests whether the firmware needs those clears.
 - `prepare.sh` copies `patches/mt76` into
   `package/kernel/mt76/patches-mediatek-6.18`, the directory X-WRT's mt76
   package uses for mediatek on Linux 6.18. It fails if X-WRT no longer carries
