@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nico <44285514+NICOLE1224@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:21:46 +0800
+Subject: [PATCH] wifi: mt76: mt7996: test reverting the MCU message and PS
+ sync changes
+
+This revert is for testing only. On a Tenda BE12 Pro (MT7987A + MT7992)
+with MT7992 firmware 20260720 and mt76 20261227, a new WMM station's
+EAPOL M1 can stay at the head of its PLE AC03 queue, so the 4-way
+handshake never completes. mt76 20261107 with the same firmware did not
+show this. Reverting a4bc3dd9 did not help.
+
+This reverts the changes between the two versions that alter the MCU
+messages the firmware receives:
+- 35de3351 "fix FT-SAE by adding BIP batch key handling" (ptpt52's
+  rework of 198e68a9; without it the IGTK falls back to software, as
+  before)
+- 4fe0a845 "mask the LDPC bits of STA_REC_HT, _VHT and _HE_V2"
+- 90dedf94 "wait for the answer of each state command"
+- 6e50dcb8 "hold the mutex across the thermal protection store"
+- 08feb26e "keep the BSS TX power over a regulatory change"
+- 9b06eef0 "limit the SKU TX power to the current channel"
+- 461aea7a "use the default timeout for STA_REC and BSS_INFO"
+
+It also reverts the changes to station PS state tracking:
+- 742a17cc "keep the TWT state out of the PS flag"
+- 4bbb6457 "apply the PS sync bitmap to MLD stations alone"
+- e3cc8729 "clear the PS state of stations at a reset"
+
+The tests added by 35de3351 are left in place; they are not built.
+---
+ mt7996/init.c   |   5 ++-
+ mt7996/mac.c    |  30 ++------------
+ mt7996/main.c   |  49 ++++++----------------
+ mt7996/mcu.c    | 107 +++++++++++-------------------------------------
+ mt7996/mt7996.h |   2 -
+ 5 files changed, 41 insertions(+), 152 deletions(-)
+
+diff --git a/mt7996/init.c b/mt7996/init.c
+index c634fbc..a7e89a2 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -158,8 +158,9 @@ static ssize_t mt7996_thermal_temp_store(struct device *dev,
+ 	}
+ 
+ 	phy->throttle_temp[i - 1] = val;
+-	ret = mt7996_mcu_set_thermal_protect(phy, true);
+ 	mutex_unlock(&phy->dev->mt76.mutex);
++
++	ret = mt7996_mcu_set_thermal_protect(phy, true);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -375,6 +376,7 @@ static void __mt7996_init_txpower(struct mt7996_phy *phy,
+ 		target_power = DIV_ROUND_UP(target_power, 2);
+ 		chan->max_power = min_t(int, chan->max_reg_power,
+ 					target_power);
++		phy->txpower = max(phy->txpower, chan->max_power);
+ 		chan->orig_mpwr = target_power;
+ 	}
+ }
+@@ -424,7 +426,6 @@ mt7996_init_wiphy_band(struct ieee80211_hw *hw, struct mt7996_phy *phy)
+ 
+ 	phy->slottime = 9;
+ 	phy->beacon_rate = -1;
+-	phy->txpower = INT_MIN;
+ 	phy->rxfilter = MT_WF_RFCR_DROP_OTHER_UC;
+ 
+ 	if (phy->mt76->cap.has_2ghz) {
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 9047526..13e0a11 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2556,24 +2556,6 @@ mt7996_mac_reset_sta_iter(void *data, struct ieee80211_sta *sta)
+ 		mt7996_mac_sta_remove_link(dev, sta, i, true);
+ }
+ 
+-static void
+-mt7996_mac_reset_sta_ps(struct mt7996_dev *dev)
+-{
+-	int i;
+-
+-	rcu_read_lock();
+-	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+-		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
+-
+-		if (!wcid_to_sta(wcid) ||
+-		    !test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+-			continue;
+-
+-		mt76_sta_ps_transition(&dev->mt76, wcid, false);
+-	}
+-	rcu_read_unlock();
+-}
+-
+ static void
+ mt7996_mac_reset_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+ {
+@@ -2787,8 +2769,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 
+ 		msta_link = container_of(flow, struct mt7996_sta_link,
+ 					 twt.flow[flow->id]);
+-		WRITE_ONCE(msta_link->twt.flowid_mask,
+-			   msta_link->twt.flowid_mask & ~BIT(flow->id));
++		msta_link->twt.flowid_mask &= ~BIT(flow->id);
+ 		list_del_init(&flow->list);
+ 	}
+ 	dev->twt.table_mask = 0;
+@@ -2934,7 +2915,6 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+ 	mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+-	mt7996_mac_reset_sta_ps(dev);
+ 
+ 	/* enable DMA Rx/Tx and interrupt */
+ 	mt7996_dma_start(dev, false, false);
+@@ -3625,18 +3605,15 @@ void mt7996_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 	}
+ 	flow->tsf = le64_to_cpu(twt_agrt->twt);
+ 
+-	WRITE_ONCE(msta_link->twt.flowid_mask,
+-		   msta_link->twt.flowid_mask | BIT(flowid));
+ 	if (mt7996_mcu_twt_agrt_update(dev, &msta->vif->deflink, flow,
+ 				       MCU_TWT_AGRT_ADD)) {
+-		WRITE_ONCE(msta_link->twt.flowid_mask,
+-			   msta_link->twt.flowid_mask & ~BIT(flowid));
+ 		list_del(&flow->list);
+ 		goto unlock;
+ 	}
+ 
+ 	setup_cmd = TWT_SETUP_CMD_ACCEPT;
+ 	dev->twt.table_mask |= BIT(table_id);
++	msta_link->twt.flowid_mask |= BIT(flowid);
+ 	dev->twt.n_agrt++;
+ 
+ unlock:
+@@ -3668,8 +3645,7 @@ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
+ 		return;
+ 
+ 	list_del_init(&flow->list);
+-	WRITE_ONCE(msta_link->twt.flowid_mask,
+-		   msta_link->twt.flowid_mask & ~BIT(flowid));
++	msta_link->twt.flowid_mask &= ~BIT(flowid);
+ 	dev->twt.table_mask &= ~BIT(flow->table_id);
+ 	dev->twt.n_agrt--;
+ }
+diff --git a/mt7996/main.c b/mt7996/main.c
+index e11c1e5..d25f517 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -205,7 +205,7 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	struct mt7996_vif_link *link;
+ 	int idx = key->keyidx;
+ 	u8 *wcid_keyidx;
+-	bool is_bigtk, is_igtk;
++	bool is_bigtk;
+ 	int err;
+ 
+ 	link = mt7996_vif_link(dev, vif, link_id);
+@@ -231,20 +231,15 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	wcid_keyidx = &msta_link->wcid.hw_key_idx;
+ 
+ 	is_bigtk = key->keyidx == 6 || key->keyidx == 7;
+-	is_igtk = key->cipher == WLAN_CIPHER_SUITE_AES_CMAC &&
+-		  (key->keyidx == 4 || key->keyidx == 5);
+-	/* IGTK updates must batch a successfully installed CCMP data key. */
+-	if (cmd == SET_KEY && is_igtk && !msta_link->bip_valid)
+-		return -EOPNOTSUPP;
+-
+ 	switch (key->cipher) {
+ 	case WLAN_CIPHER_SUITE_AES_CMAC:
+ 	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+-		/* IGTK shares the GTK WCID; keep both data and BIGTK indices. */
+-		wcid_keyidx = is_bigtk ? &msta_link->wcid.hw_key_idx2 : NULL;
+-		key->flags |= IEEE80211_KEY_FLAG_GENERATE_MMIE;
++		if (is_bigtk) {
++			wcid_keyidx = &msta_link->wcid.hw_key_idx2;
++			key->flags |= IEEE80211_KEY_FLAG_GENERATE_MMIE;
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -254,7 +249,7 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	if (!link_conf)
+ 		link_conf = &vif->bss_conf;
+ 
+-	if (cmd == SET_KEY && !sta && key->keyidx < 4 && !link->mt76.cipher) {
++	if (cmd == SET_KEY && !sta && !link->mt76.cipher) {
+ 		struct mt7996_phy *phy = mt7996_vif_link_phy(link);
+ 
+ 		link->mt76.cipher =
+@@ -264,17 +259,10 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 						&link->mt76, msta_link, true);
+ 	}
+ 
+-	if (wcid_keyidx) {
+-		if (cmd == SET_KEY)
+-			*wcid_keyidx = idx;
+-		else if (idx == *wcid_keyidx)
+-			*wcid_keyidx = -1;
+-	}
+-
+-	/* Do not reuse a removed or replaced data key in a BIP batch. */
+-	if (key->keyidx < 4 &&
+-	    (cmd == SET_KEY || key->keyidx == msta_link->bip.keyidx))
+-		msta_link->bip_valid = false;
++	if (cmd == SET_KEY)
++		*wcid_keyidx = idx;
++	else if (idx == *wcid_keyidx)
++		*wcid_keyidx = -1;
+ 
+ 	/* only do remove key for BIGTK */
+ 	if (cmd != SET_KEY && !is_bigtk)
+@@ -282,17 +270,10 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 
+ 	mt76_wcid_key_link_setup(&msta_link->wcid, key);
+ 
+-	err = mt7996_mcu_add_key(&dev->mt76, link,
+-				 msta_link->bip_valid ? &msta_link->bip : NULL, key,
++	err = mt7996_mcu_add_key(&dev->mt76, link, key,
+ 				 MCU_WMWA_UNI_CMD(STA_REC_UPDATE),
+ 				 &msta_link->wcid, cmd);
+ 
+-	if (!err && cmd == SET_KEY && key->cipher == WLAN_CIPHER_SUITE_CCMP) {
+-		memcpy(msta_link->bip.key, key->key, key->keylen);
+-		msta_link->bip.keyidx = key->keyidx;
+-		msta_link->bip_valid = true;
+-	}
+-
+ 	/* remove and add beacon in order to enable beacon protection */
+ 	if (cmd == SET_KEY && is_bigtk && link_conf->enable_beacon) {
+ 		mt7996_mcu_add_beacon(hw, vif, link_conf, false);
+@@ -488,7 +469,6 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 	msta_link->wcid.link_valid = ieee80211_vif_is_mld(vif);
+ 	msta_link->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 	mt76_wcid_init(&msta_link->wcid, band_idx);
+-	msta_link->bip_valid = false;
+ 
+ 	if (vif->type != NL80211_IFTYPE_AP &&
+ 	    (!mlink->omac_idx || mlink->omac_idx > 3))
+@@ -896,9 +876,6 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	case WLAN_CIPHER_SUITE_SMS4:
+ 		break;
+ 	case WLAN_CIPHER_SUITE_AES_CMAC:
+-		if (key->keyidx == 4 || key->keyidx == 5)
+-			break;
+-		fallthrough;
+ 	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+@@ -1453,7 +1430,6 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	msta_link->wcid.link_id = link_id;
+ 	msta_link->wcid.link_valid = !!sta->valid_links;
+ 	msta_link->wcid.def_wcid = &msta->deflink.wcid;
+-	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
+ 
+ 	if (link_sta->sta->tdls)
+ 		set_bit(MT_WCID_FLAG_TDLS_PEER, &msta_link->wcid.flags);
+@@ -1469,7 +1445,6 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &msta_link->wcid);
+ 	mt76_wcid_init(&msta_link->wcid, phy->mt76->band_idx);
+-	msta_link->bip_valid = false;
+ 
+ 	return 0;
+ }
+@@ -2116,7 +2091,7 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		if (msta_link->twt.flowid_mask & BIT(i))
+ 			list_del_init(&msta_link->twt.flow[i].list);
+ 	}
+-	WRITE_ONCE(msta_link->twt.flowid_mask, 0);
++	msta_link->twt.flowid_mask = 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
+ 		mt7996_mac_sta_remove_link(dev, sta, i, true);
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 9b1251f..64d8d1b 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -302,6 +302,8 @@ mt7996_mcu_set_timeout(struct mt76_dev *mdev, int cmd)
+ 	case MCU_UNI_CMD_THERMAL:
+ 	case MCU_UNI_CMD_TWT:
+ 	case MCU_UNI_CMD_GET_MIB_INFO:
++	case MCU_UNI_CMD_STA_REC_UPDATE:
++	case MCU_UNI_CMD_BSS_INFO_UPDATE:
+ 		mdev->mcu.timeout = 2 * HZ;
+ 		return;
+ 	case MCU_UNI_CMD_EFUSE_CTRL:
+@@ -952,17 +954,12 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ static void
+ mt7996_mcu_ps_transition(struct mt7996_dev *dev, u16 wcid_idx, bool ps)
+ {
+-	struct mt7996_sta_link *msta_link;
+ 	struct mt76_wcid *wcid;
+ 
+ 	wcid = mt76_wcid_ptr(dev, wcid_idx);
+ 	if (!wcid || !wcid_to_sta(wcid))
+ 		return;
+ 
+-	msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
+-	if (ps && READ_ONCE(msta_link->twt.flowid_mask))
+-		return;
+-
+ 	mt76_sta_ps_transition(&dev->mt76, wcid, ps);
+ }
+ 
+@@ -993,12 +990,12 @@ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
+ 		case UNI_PS_CLIENT_INFO: {
+ 			struct mt7996_mcu_ps_client_info *info = (void *)tlv;
+ 
+-			if (tag_len < sizeof(*info) || !info->ps_bit)
++			if (tag_len < sizeof(*info))
+ 				break;
+ 
+ 			mt7996_mcu_ps_transition(dev,
+ 						 le16_to_cpu(info->wlan_idx),
+-						 false);
++						 info->ps_bit);
+ 			break;
+ 		}
+ 		case UNI_PS_MULTI_CLIENT_INFO: {
+@@ -1025,19 +1022,9 @@ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
+ 			int bitmap_len = tag_len - sizeof(*tlv);
+ 			int i;
+ 
+-			for (i = 0; i < bitmap_len * 8; i++) {
+-				struct ieee80211_sta *sta;
+-				struct mt76_wcid *wcid;
+-				bool ps;
+-
+-				wcid = mt76_wcid_ptr(dev, i);
+-				sta = wcid_to_sta(wcid);
+-				if (!sta || !sta->mlo)
+-					continue;
+-
+-				ps = bitmap[i / 8] & BIT(i % 8);
+-				mt76_sta_ps_transition(&dev->mt76, wcid, ps);
+-			}
++			for (i = 0; i < bitmap_len * 8; i++)
++				mt7996_mcu_ps_transition(dev, i,
++					!!(bitmap[i / 8] & BIT(i % 8)));
+ 			break;
+ 		}
+ 		}
+@@ -1725,7 +1712,6 @@ int mt7996_mcu_add_rx_ba(struct mt7996_dev *dev,
+ 
+ static void
+ mt7996_mcu_sta_he_tlv(struct sk_buff *skb,
+-		      struct ieee80211_bss_conf *link_conf,
+ 		      struct ieee80211_link_sta *link_sta,
+ 		      struct mt7996_vif_link *link)
+ {
+@@ -1747,9 +1733,6 @@ mt7996_mcu_sta_he_tlv(struct sk_buff *skb,
+ 		he->he_phy_cap[i] = elem->phy_cap_info[i];
+ 	}
+ 
+-	if (link_conf->vif->type == NL80211_IFTYPE_AP && !link_conf->he_ldpc)
+-		he->he_phy_cap[1] &= ~IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+-
+ 	mcs_map = link_sta->he_cap.he_mcs_nss_supp;
+ 	switch (link_sta->bandwidth) {
+ 	case IEEE80211_STA_RX_BW_160:
+@@ -1832,23 +1815,18 @@ mt7996_mcu_sta_eht_tlv(struct sk_buff *skb,
+ }
+ 
+ static void
+-mt7996_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+-		      struct ieee80211_link_sta *link_sta)
++mt7996_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
+ {
+-	u16 cap = link_sta->ht_cap.cap;
+ 	struct sta_rec_ht_uni *ht;
+ 	struct tlv *tlv;
+ 
+ 	if (!link_sta->ht_cap.ht_supported)
+ 		return;
+ 
+-	if (link_conf->vif->type == NL80211_IFTYPE_AP && !link_conf->ht_ldpc)
+-		cap &= ~IEEE80211_HT_CAP_LDPC_CODING;
+-
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_HT, sizeof(*ht));
+ 
+ 	ht = (struct sta_rec_ht_uni *)tlv;
+-	ht->ht_cap = cpu_to_le16(cap);
++	ht->ht_cap = cpu_to_le16(link_sta->ht_cap.cap);
+ 	ht->ampdu_param = u8_encode_bits(link_sta->ht_cap.ampdu_factor,
+ 					 IEEE80211_HT_AMPDU_PARM_FACTOR) |
+ 			  u8_encode_bits(link_sta->ht_cap.ampdu_density,
+@@ -1856,10 +1834,8 @@ mt7996_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+ }
+ 
+ static void
+-mt7996_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+-		       struct ieee80211_link_sta *link_sta)
++mt7996_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
+ {
+-	u32 cap = link_sta->vht_cap.cap;
+ 	struct sta_rec_vht *vht;
+ 	struct tlv *tlv;
+ 
+@@ -1867,13 +1843,10 @@ mt7996_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf
+ 	if (!link_sta->he_6ghz_capa.capa && !link_sta->vht_cap.vht_supported)
+ 		return;
+ 
+-	if (link_conf->vif->type == NL80211_IFTYPE_AP && !link_conf->vht_ldpc)
+-		cap &= ~IEEE80211_VHT_CAP_RXLDPC;
+-
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_VHT, sizeof(*vht));
+ 
+ 	vht = (struct sta_rec_vht *)tlv;
+-	vht->vht_cap = cpu_to_le32(cap);
++	vht->vht_cap = cpu_to_le32(link_sta->vht_cap.cap);
+ 	vht->vht_rx_mcs_map = link_sta->vht_cap.vht_mcs.rx_mcs_map;
+ 	vht->vht_tx_mcs_map = link_sta->vht_cap.vht_mcs.tx_mcs_map;
+ }
+@@ -2791,7 +2764,7 @@ int mt7996_mcu_add_rate_ctrl(struct mt7996_dev *dev, struct mt7996_sta *msta,
+ 	 * update sta_rec_he here.
+ 	 */
+ 	if (changed)
+-		mt7996_mcu_sta_he_tlv(skb, link_conf, link_sta, link);
++		mt7996_mcu_sta_he_tlv(skb, link_sta, link);
+ 
+ 	/* sta_rec_ra accommodates BW, NSS and only MCS range format
+ 	 * i.e 0-{7,8,9} for VHT.
+@@ -3347,16 +3320,16 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ 						link);
+ 		}
+ 		/* starec ht */
+-		mt7996_mcu_sta_ht_tlv(skb, link_conf, link_sta);
++		mt7996_mcu_sta_ht_tlv(skb, link_sta);
+ 		/* starec vht */
+-		mt7996_mcu_sta_vht_tlv(skb, link_conf, link_sta);
++		mt7996_mcu_sta_vht_tlv(skb, link_sta);
+ 		/* starec uapsd */
+ 		mt76_connac_mcu_sta_uapsd(skb, link_conf->vif, sta);
+ 		/* starec amsdu */
+ 		mt7996_mcu_sta_amsdu_tlv(dev, skb, link_conf->vif, link_sta,
+ 					 msta_link);
+ 		/* starec he */
+-		mt7996_mcu_sta_he_tlv(skb, link_conf, link_sta, link);
++		mt7996_mcu_sta_he_tlv(skb, link_sta, link);
+ 		/* starec he 6g*/
+ 		mt7996_mcu_sta_he_6g_tlv(skb, link_sta);
+ 		/* starec eht */
+@@ -3471,7 +3444,6 @@ void mt7996_mcu_update_sta_rec_bw(void *data, struct ieee80211_sta *sta)
+ static int
+ mt7996_mcu_sta_key_tlv(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 		       struct sk_buff *skb,
+-		       struct mt76_connac_sta_key_conf *sta_key_conf,
+ 		       struct ieee80211_key_conf *key,
+ 		       enum set_key_cmd cmd)
+ {
+@@ -3498,35 +3470,6 @@ mt7996_mcu_sta_key_tlv(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 	if (cipher == MCU_CIPHER_NONE)
+ 		return -EOPNOTSUPP;
+ 
+-	if (cipher == MCU_CIPHER_BIP_CMAC_128 &&
+-	    (key->keyidx == 4 || key->keyidx == 5)) {
+-		if (!sta_key_conf)
+-			return -EOPNOTSUPP;
+-
+-		/* Batch IGTK with an installed CCMP key for FT-SAE.
+-		 * BIGTK must use the beacon protection mapping below.
+-		 */
+-		sec_key->mgmt_prot = 0;
+-		sec_key->cipher_id = MCU_CIPHER_AES_CCMP;
+-		sec_key->cipher_len = sizeof(*sec_key);
+-		sec_key->key_id = sta_key_conf->keyidx;
+-		sec_key->key_len = 16;
+-		sec_key->need_resp = 0;
+-		memcpy(sec_key->key, sta_key_conf->key, 16);
+-
+-		sec_key = &sec->key[1];
+-		sec_key->wlan_idx = cpu_to_le16(wcid->idx);
+-		sec_key->mgmt_prot = 1;
+-		sec_key->cipher_id = MCU_CIPHER_BIP_CMAC_128;
+-		sec_key->cipher_len = sizeof(*sec_key);
+-		sec_key->key_id = key->keyidx;
+-		sec_key->key_len = 16;
+-		sec_key->need_resp = 0;
+-		memcpy(sec_key->key, key->key, 16);
+-		sec->n_cipher = 2;
+-		return 0;
+-	}
+-
+ 	sec_key->mgmt_prot = 0;
+ 	sec_key->cipher_id = cipher;
+ 	sec_key->cipher_len = sizeof(*sec_key);
+@@ -3569,7 +3512,6 @@ mt7996_mcu_sta_key_tlv(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ }
+ 
+ int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
+-		       struct mt76_connac_sta_key_conf *sta_key_conf,
+ 		       struct ieee80211_key_conf *key, int mcu_cmd,
+ 		       struct mt76_wcid *wcid, enum set_key_cmd cmd)
+ {
+@@ -3581,7 +3523,7 @@ int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
+ 	if (IS_ERR(skb))
+ 		return PTR_ERR(skb);
+ 
+-	ret = mt7996_mcu_sta_key_tlv(dev, wcid, skb, sta_key_conf, key, cmd);
++	ret = mt7996_mcu_sta_key_tlv(dev, wcid, skb, key, cmd);
+ 	if (ret) {
+ 		dev_kfree_skb(skb);
+ 		return ret;
+@@ -4752,7 +4694,7 @@ mt7996_mcu_background_chain_ctrl(struct mt7996_phy *phy,
+ 	req.band = chandef ? chandef->chan->band == NL80211_BAND_5GHZ : 1;
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(OFFCH_SCAN_CTRL),
+-				 &req, sizeof(req), true);
++				 &req, sizeof(req), false);
+ }
+ 
+ int mt7996_mcu_rdd_background_enable(struct mt7996_phy *phy,
+@@ -5458,7 +5400,7 @@ int mt7996_mcu_set_thermal_throttling(struct mt7996_phy *phy, u8 state)
+ 		state /= 2;
+ 
+ 		ret = mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(THERMAL),
+-					&req, sizeof(req), true);
++					&req, sizeof(req), false);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -5490,7 +5432,7 @@ int mt7996_mcu_set_thermal_protect(struct mt7996_phy *phy, bool enable)
+ 	req.tag = cpu_to_le16(UNI_CMD_THERMAL_PROTECT_DISABLE);
+ 
+ 	ret = mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(THERMAL),
+-				&req, sizeof(req) - sizeof(req.enable), true);
++				&req, sizeof(req) - sizeof(req.enable), false);
+ 	if (ret || !enable)
+ 		return ret;
+ 
+@@ -5503,7 +5445,7 @@ int mt7996_mcu_set_thermal_protect(struct mt7996_phy *phy, bool enable)
+ 	req.len = cpu_to_le16(sizeof(req) - 4);
+ 
+ 	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_WM_UNI_CMD(THERMAL),
+-				 &req, sizeof(req), true);
++				 &req, sizeof(req), false);
+ }
+ 
+ int mt7996_mcu_set_ser(struct mt7996_dev *dev, u8 action, u8 val, u8 band)
+@@ -6068,7 +6010,7 @@ int mt7996_mcu_set_fixed_rate_table(struct mt7996_phy *phy, u8 table_idx,
+ 	}
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(FIXED_RATE_TABLE),
+-				 &req, sizeof(req), true);
++				 &req, sizeof(req), false);
+ }
+ 
+ int mt7996_mcu_rf_regval(struct mt7996_dev *dev, u32 regidx, u32 *val, bool set)
+@@ -6277,7 +6219,7 @@ int mt7996_mcu_set_tx_power_ctrl(struct mt7996_phy *phy, u8 power_ctrl_id, u8 da
+ 	}
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(TXPOWER),
+-				 &req, sizeof(req), true);
++				 &req, sizeof(req), false);
+ }
+ 
+ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+@@ -6304,10 +6246,7 @@ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ 	struct sk_buff *skb;
+ 	int i, tx_power;
+ 
+-	tx_power = mphy->chandef.chan->max_power;
+-	if (phy->txpower != INT_MIN)
+-		tx_power = min(tx_power, phy->txpower);
+-	tx_power = mt76_get_power_bound(mphy, tx_power);
++	tx_power = mt76_get_power_bound(mphy, phy->txpower);
+ 	tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
+ 					      &la, tx_power);
+ 	mphy->txpower_cur = tx_power;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index f6aaa28..947bb7a 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -310,7 +310,6 @@ struct mt7996_sta_link {
+ 	unsigned long changed;
+ 
+ 	struct mt76_connac_sta_key_conf bip;
+-	bool bip_valid;
+ 
+ 	struct {
+ 		u8 flowid_mask;
+@@ -1067,7 +1066,6 @@ int mt7996_init_debugfs(struct mt7996_dev *dev);
+ void mt7996_debugfs_rx_fw_monitor(struct mt7996_dev *dev, const void *data, int len);
+ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len);
+ int mt7996_mcu_add_key(struct mt76_dev *dev, struct mt7996_vif_link *link,
+-		       struct mt76_connac_sta_key_conf *sta_key_conf,
+ 		       struct ieee80211_key_conf *key, int mcu_cmd,
+ 		       struct mt76_wcid *wcid, enum set_key_cmd cmd);
+ int mt7996_mcu_bcn_prot_enable(struct mt7996_dev *dev,
