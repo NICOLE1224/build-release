@@ -64,6 +64,15 @@ ptpt52/mt76 `20261227`. This test branch adds local fixes on top of that port.
   before that reset finishes, WDMA is left unprogrammed and Wi-Fi RX stops.
   The patch makes mt76 wait for the FE reset and requests a full Wi-Fi
   recovery when it misses it.
+- `patches/mt76/116-...` is a test-only change. It stops mt76 from sending the
+  per-station VoW setup (`VOW_DRR_CTRL_STA_PAUSE` and `VOW_DRR_CTRL_STA_ALL`)
+  after each station record update, and leaves WATF and ATF off at init, as
+  the MediaTek SDK driver does. With mt76 `20261227` and MT7992 firmware
+  `20260720`, 2.4 GHz unicast TX can stop for minutes to an hour soon after
+  boot, and new stations cannot finish the 4-way handshake. Twice this started
+  right after the firmware rejected a VOW command. Reverting `a4bc3dd9`, and
+  the MCU message and PS sync changes between `20261107` and `20261227`, did
+  not help.
 - `prepare.sh` copies `patches/mt76` into
   `package/kernel/mt76/patches-mediatek-6.18`, the directory X-WRT's mt76
   package uses for mediatek on Linux 6.18. It fails if X-WRT no longer carries

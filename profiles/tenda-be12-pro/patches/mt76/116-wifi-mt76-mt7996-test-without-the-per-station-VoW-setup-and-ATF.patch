@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nico <44285514+NICOLE1224@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:06:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: test without the per-station VoW setup
+ and ATF
+
+This change is for testing only. On a Tenda BE12 Pro (MT7987A + MT7992)
+with MT7992 firmware 20260720 and mt76 20261227, 2.4 GHz unicast TX can
+stop for minutes to an hour soon after boot. New stations cannot get the
+EAPOL M1 out of the head of their PLE AC03 queue, so the 4-way handshake
+never completes, and stations that are already connected stop getting
+frames too. Twice it started right after the firmware rejected a VOW
+command ("cid 0037 failed: firmware status 0xc0000001"). Reverting
+a4bc3dd9, and the MCU message and PS sync changes between 20261107 and
+20261227, did not help.
+
+Commit 910db36a ("HW ATF support") sends VOW_DRR_CTRL_STA_PAUSE and
+VOW_DRR_CTRL_STA_ALL after every station record update and turns on
+WATF and ATF by default. The MediaTek SDK driver keeps WATF off and
+compiles the per-station VoW setup out.
+
+Do the same: drop the VoW setup from mt7996_mcu_add_sta() and leave
+vow_atf_en off at init. The band-level VoW setup at init is still sent,
+with the ATF features off, and debugfs vow_atf can still turn ATF on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mt7996/init.c |  2 +-
+ mt7996/mcu.c  | 31 ++-----------------------------
+ 2 files changed, 3 insertions(+), 30 deletions(-)
+
+diff --git a/mt7996/init.c b/mt7996/init.c
+index c634fbc0..4b8abd99 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -696,7 +696,7 @@ int mt7996_txbf_init(struct mt7996_dev *dev)
+ 
+ void mt7996_vow_init(struct mt7996_phy *phy)
+ {
+-	phy->dev->vow_atf_en = true;
++	phy->dev->vow_atf_en = false;
+ 
+ 	mt7996_mcu_set_vow_drr_ctrl(phy->dev, phy->mt76->band_idx, NULL, NULL,
+ 				    VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 9b1251f8..23f04888 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -3021,21 +3021,6 @@ int mt7996_mcu_set_scs(struct mt7996_dev *dev, u16 wlan_idx,
+ 				 sizeof(req), true);
+ }
+ 
+-static int
+-mt7996_mcu_sta_init_vow(struct mt7996_dev *dev, struct mt76_vif_link *mvif,
+-			struct mt76_wcid *wcid, u16 weight)
+-{
+-	int ret;
+-
+-	ret = mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid, mvif,
+-					  VOW_DRR_CTRL_STA_PAUSE, 0);
+-	if (ret)
+-		return ret;
+-
+-	return mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid, mvif,
+-					   VOW_DRR_CTRL_STA_ALL, weight);
+-}
+-
+ int mt7996_mcu_mld_reconf_stop_link(struct mt7996_dev *dev,
+ 				    struct ieee80211_vif *vif,
+ 				    u16 removed_links)
+@@ -3309,13 +3294,7 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ {
+ 	struct mt76_wcid *wcid = msta_link ? &msta_link->wcid : link->mt76.wcid;
+ 	struct ieee80211_sta *sta = link_sta ? link_sta->sta : NULL;
+-	u16 weight = IEEE80211_DEFAULT_AIRTIME_WEIGHT;
+ 	struct sk_buff *skb;
+-	int ret;
+-
+-	if (sta)
+-		weight = mt7996_sta_airtime_weight((struct mt7996_sta *)
+-						   sta->drv_priv);
+ 
+ 	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76, wcid,
+ 					      MT7996_STA_UPDATE_MAX_SIZE);
+@@ -3372,14 +3351,8 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ 	}
+ 
+ out:
+-	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+-				    MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+-	if (ret || conn_state == CONN_STATE_DISCONNECT)
+-		return ret;
+-
+-	mt7996_mcu_sta_init_vow(dev, &link->mt76, wcid, weight);
+-
+-	return 0;
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+ }
+ 
+ int mt7996_mcu_teardown_mld_sta(struct mt7996_dev *dev,
