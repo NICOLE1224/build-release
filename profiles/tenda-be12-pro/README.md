@@ -74,6 +74,14 @@ The fix changes mt76 reset code that mt7915 shares. Treat this firmware as a
 test build. The workflow on this branch uploads it as an Actions artifact and
 does not publish a release.
 
+The `scheduled-follow-test` workflow on the default branch checks this branch
+four times a day. It starts a build with the newest X-WRT tag when that tag or
+the branch head differs from the last successful build; Sing-box and MosDNS
+updates alone do not start one. When X-WRT moves mt76 to another version or
+its defconfig changes the seed, the scheduled build fails before compiling
+until `patches/mt76`, `MT7987_WED_MT76_VERSION` or `config.seed` is updated
+here.
+
 On this firmware, 2.4 GHz unicast TX can stop inside the MT7992 firmware
 until the firmware is reloaded (openwrt/mt76#1195).
 `router/mt76-stall-watchdog/` is a stopgap service for the router. It detects

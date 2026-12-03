@@ -1,6 +1,11 @@
-# Test build of the MT7987 WED patches. It publishes only an Actions artifact,
-# never a release, so it cannot replace the official BE12 Pro release assets.
-name: x-wrt-tenda-be12-pro-mt7987-wed-test
+# Test build that follows the newest official X-WRT tag with the MT7987 WED
+# fix in patches/mt76. The default branch's scheduled-follow-test workflow
+# starts it four times a day when the tag or this branch has changed. It
+# publishes only an Actions artifact, never a release, so it cannot replace the
+# official BE12 Pro release assets.
+name: x-wrt-tenda-be12-pro-follow-test
+# The scheduler reads the X-WRT tag from the last word of the run name.
+run-name: BE12 Pro follow test ${{ inputs.release_tag || 'newest-tag' }}
 
 on:
   workflow_dispatch:
@@ -152,7 +157,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v7
         with:
-          name: x-wrt-tenda-be12-pro-mt7987-wed-test
+          name: x-wrt-tenda-be12-pro-follow-test
           path: |
             x-wrt/rom/
             build-manifest.txt
