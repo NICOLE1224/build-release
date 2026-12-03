@@ -14,14 +14,19 @@ command ("cid 0037 failed: firmware status 0xc0000001"). Reverting
 a4bc3dd9, and the MCU message and PS sync changes between 20261107 and
 20261227, did not help.
 
-Commit 910db36a ("HW ATF support") sends VOW_DRR_CTRL_STA_PAUSE and
-VOW_DRR_CTRL_STA_ALL after every station record update and turns on
-WATF and ATF by default. The MediaTek SDK driver keeps WATF off and
-compiles the per-station VoW setup out.
+Commits 910db36a ("HW ATF support") and da2c90d2 ("send the STA_REC
+before the per-station VoW setup") make mt7996_mcu_add_sta() send
+VOW_DRR_CTRL_STA_PAUSE and VOW_DRR_CTRL_STA_ALL after each connect or
+port-secure station record, the BMC entries included. 910db36a also
+turns on WATF and ATF by default. The MediaTek SDK driver compiles the
+per-station VoW setup out and keeps WATF off, but leaves ATF on.
 
-Do the same: drop the VoW setup from mt7996_mcu_add_sta() and leave
-vow_atf_en off at init. The band-level VoW setup at init is still sent,
-with the ATF features off, and debugfs vow_atf can still turn ATF on.
+Drop the per-station VoW setup from mt7996_mcu_add_sta(), as the SDK
+does, and leave vow_atf_en off at init. That one flag controls both WATF
+and ATF, so both are off. The band-level VoW setup is still sent at init
+and after a full recovery, with the ATF features off. Writing 1 to the
+debugfs vow_atf does not bring back the original behaviour: no station
+gets its VoW setup, and a full recovery turns the flag off again.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
