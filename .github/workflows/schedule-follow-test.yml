@@ -1,0 +1,39 @@
+name: scheduled-follow-test
+
+# GitHub runs scheduled workflows only from the default branch. Four times a
+# day this workflow starts the BE12 Pro test build on test/x-wrt-follow with
+# the newest X-WRT tag when that tag or the branch head differs from the last
+# successful test build. The test build uploads only an Actions artifact.
+
+on:
+  schedule:
+    - cron: '47 3,9,15,21 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if the last test build is current.
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: scheduled-follow-test
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout scheduler
+        uses: actions/checkout@v7
+
+      - name: Dispatch the follow test build if out of date
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+          SCOPE: follow-test
+        run: sh .github/schedule-builds.sh

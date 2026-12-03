@@ -10,18 +10,31 @@
 # release tag), the newest stable Sing-box (BE12 Pro) and the MosDNS branch head
 # (BE12 Pro, RAX3000M). Pinned inputs change only through branch commits.
 #
+# With SCOPE=follow-test it checks only the BE12 Pro test build on
+# test/x-wrt-follow, which publishes no release; see follow_test below.
+#
 # Environment:
 #   GITHUB_REPOSITORY  owner/name of this repository (required)
 #   FORCE=true         dispatch all firmwares regardless of their state
 #   DRY_RUN=true       print the dispatches instead of running them
 #   RETRY_HOURS=6      wait this long before retrying a failed branch head
+#   SCOPE=releases     check the four release firmwares (default), or
+#   SCOPE=follow-test  check only the test/x-wrt-follow test build
 set -eu
 
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}
 force=${FORCE:-false}
 dry_run=${DRY_RUN:-false}
 retry_hours=${RETRY_HOURS:-6}
+scope=${SCOPE:-releases}
 workflow=main.yml
+case "$scope" in
+releases | follow-test) ;;
+*)
+	echo "schedule: unknown SCOPE: $scope" >&2
+	exit 1
+	;;
+esac
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT HUP INT TERM
 
@@ -133,10 +146,39 @@ dispatch() {
 	gh workflow run "$workflow" --repo "$repo" --ref "$branch" $args
 }
 
+# The test build on test/x-wrt-follow publishes no release. Its workflow ends
+# each run name with the X-WRT tag it builds, so the tag and head commit of its
+# last successful run stand in for a release manifest. Sing-box and MosDNS
+# updates alone do not start it.
+follow_test() {
+	branch=test/x-wrt-follow
+	last=$(gh run list --repo "$repo" --workflow "$workflow" --branch "$branch" \
+		--status success --limit 1 --json displayTitle,headSha --jq '
+		(first(.[]) // {displayTitle: "none", headSha: "none"}) |
+		"\(.displayTitle | split(" ") | last) \(.headSha)"') || {
+		echo "$branch: cannot list builds; skipping"
+		return 0
+	}
+	head_sha=$(gh api "repos/$repo/branches/$branch" --jq .commit.sha) || {
+		echo "$branch: cannot resolve branch head; skipping"
+		return 0
+	}
+	if [ "$force" != true ] && [ "$last" = "$xwrt_tag $head_sha" ]; then
+		echo "$branch: test build of $xwrt_tag at $head_sha is current"
+	elif [ "$force" = true ] || ! branch_is_blocked "$branch"; then
+		dispatch "$branch" "release_tag=$xwrt_tag"
+	fi
+}
+
 xwrt_tag=$(latest_xwrt_tag)
 printf '%s\n' "$xwrt_tag" | grep -Eqx '[0-9]+[.][0-9]+_b[0-9]{12}' ||
 	die "cannot resolve the newest X-WRT tag"
 echo "X-WRT tag: $xwrt_tag"
+
+if [ "$scope" = follow-test ]; then
+	follow_test
+	exit 0
+fi
 
 # Tenda BE12 Pro: release tag is the X-WRT tag.
 branch=tenda-be12-pro

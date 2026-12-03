@@ -77,6 +77,18 @@ dispatching anything:
 GITHUB_REPOSITORY=NICOLE1224/build-release DRY_RUN=true sh .github/schedule-builds.sh
 ```
 
+A second workflow, `scheduled-follow-test`
+(`.github/workflows/schedule-follow-test.yml`), runs the same script with
+`SCOPE=follow-test` four times a day, at 03:47, 09:47, 15:47 and 21:47 UTC.
+It starts the BE12 Pro test build on `test/x-wrt-follow` with the newest X-WRT
+tag when that tag or the branch head differs from the branch's last
+successful build, with the same rules for running and failed builds. The test
+build publishes no release, so its workflow ends each run name with the X-WRT
+tag it builds, and the script reads the tag from there. Sing-box and MosDNS
+updates alone do not start it. Its **Run workflow** with `force` dispatches the
+test build regardless. Add `SCOPE=follow-test` to the command above to check
+it locally.
+
 Successful runs publish:
 
 - the initramfs and sysupgrade `.bin` images directly;
