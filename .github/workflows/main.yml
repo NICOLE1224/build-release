@@ -1,17 +1,19 @@
-# Test build that follows the newest official X-WRT tag with the MT7987 WED
-# fix in patches/mt76. The default branch's scheduled-follow-test workflow
-# starts it four times a day when the tag or this branch has changed. It
-# publishes only an Actions artifact, never a release, so it cannot replace the
-# official BE12 Pro release assets.
+# Test build of the X-WRT source of the issue #503 r4 test firmware
+# (XWRT_SOURCE_COMMIT in profiles/tenda-be12-pro/sources.env) with the r4
+# diagnostics patch and our own packages. The default branch's
+# scheduled-follow-test workflow starts it four times a day when the newest
+# X-WRT tag or this branch has changed. It publishes only an Actions artifact,
+# never a release, so it cannot replace the official BE12 Pro release assets.
 name: x-wrt-tenda-be12-pro-follow-test
-# The scheduler reads the X-WRT tag from the last word of the run name.
-run-name: BE12 Pro follow test ${{ inputs.release_tag || 'newest-tag' }}
+# The scheduler reads the X-WRT tag from the last word of the run name. The
+# source is pinned, so that tag only marks when the scheduler last checked.
+run-name: BE12 Pro follow test (pinned r4 source) ${{ inputs.release_tag || 'newest-tag' }}
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Official x-wrt/x-wrt release tag; empty selects the newest tag.
+        description: Newest x-wrt/x-wrt tag seen by the scheduler; empty resolves it. The build uses the pinned source either way.
         required: false
         type: string
 
@@ -30,7 +32,7 @@ jobs:
       - name: Checkout build definition
         uses: actions/checkout@v7
 
-      - name: Resolve official release
+      - name: Resolve pinned source
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,6 +40,7 @@ jobs:
         run: |
           set -eu
 
+          # Only the run name uses this tag; see run-name above.
           release_tag="${INPUT_RELEASE_TAG}"
           if [ -z "${release_tag}" ]; then
             release_tag="$(
@@ -52,16 +55,12 @@ jobs:
           printf '%s\n' "${release_tag}" |
             grep -Eq '^[0-9]+[.][0-9]+_b[0-9]{12}$'
 
-          tag_refs="$(
-            git ls-remote --tags https://github.com/x-wrt/x-wrt.git \
-              "refs/tags/${release_tag}" "refs/tags/${release_tag}^{}"
-          )"
-          source_commit="$(
-            printf '%s\n' "${tag_refs}" |
-              awk '$2 ~ /\^\{\}$/ { peeled = $1 } $2 !~ /\^\{\}$/ { tag = $1 }
-                   END { if (peeled != "") print peeled; else print tag }'
-          )"
-          test -n "${source_commit}"
+          . profiles/tenda-be12-pro/sources.env
+          source_commit="${XWRT_SOURCE_COMMIT}"
+          version_number="${XWRT_VERSION_NUMBER}"
+          printf '%s\n' "${source_commit}" | grep -Eqx '[0-9a-f]{40}'
+          printf '%s\n' "${version_number}" |
+            grep -Eq '^[0-9]+[.][0-9]+_b[0-9]{12}$'
 
           sing_box_tag="$(
             gh api -H 'X-GitHub-Api-Version: 2022-11-28' \
@@ -71,7 +70,6 @@ jobs:
           printf '%s\n' "${sing_box_tag}" |
             grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$'
 
-          . profiles/tenda-be12-pro/sources.env
           mosdns_revision="$(
             git ls-remote "${MOSDNS_REPOSITORY}" "refs/heads/${MOSDNS_BRANCH}" |
               awk '{print $1}'
@@ -81,6 +79,7 @@ jobs:
           {
             echo "release_tag=${release_tag}"
             echo "source_commit=${source_commit}"
+            echo "version_number=${version_number}"
             echo "sing_box_tag=${sing_box_tag}"
             echo "mosdns_revision=${mosdns_revision}"
           } >>"${GITHUB_OUTPUT}"
@@ -110,12 +109,14 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           df -h /
 
-      - name: Clone exact official source
+      - name: Clone exact pinned source
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
           EXPECTED_COMMIT: ${{ steps.release.outputs.source_commit }}
         run: |
-          git clone --depth 1 --branch "${RELEASE_TAG}" https://github.com/x-wrt/x-wrt.git
+          git init -q x-wrt
+          git -C x-wrt remote add origin https://github.com/x-wrt/x-wrt.git
+          git -C x-wrt fetch --depth 1 origin "${EXPECTED_COMMIT}"
+          git -C x-wrt checkout -q --detach FETCH_HEAD
           test "$(git -C x-wrt rev-parse HEAD)" = "${EXPECTED_COMMIT}"
 
       - name: Install matching official feeds
@@ -127,13 +128,13 @@ jobs:
       - name: Apply Tenda BE12 Pro profile
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+          VERSION_NUMBER: ${{ steps.release.outputs.version_number }}
           MOSDNS_RESOLVED_REVISION: ${{ steps.release.outputs.mosdns_revision }}
         run: |
           sh prepare-custom-packages.sh x-wrt
-          sh profiles/tenda-be12-pro/configure.sh x-wrt "${RELEASE_TAG}"
+          sh profiles/tenda-be12-pro/configure.sh x-wrt "${VERSION_NUMBER}"
           sh profiles/tenda-be12-pro/write-provenance.sh \
-            x-wrt "${RELEASE_TAG}" build-manifest.txt
+            x-wrt "${VERSION_NUMBER}" build-manifest.txt
           cp x-wrt/.config x-wrt/feeds/x/rom/lede/config.nico-tenda-be12-pro
 
       - name: Check build prerequisites
@@ -141,7 +142,7 @@ jobs:
 
       - name: Build firmware
         env:
-          CONFIG_VERSION_NUMBER: ${{ steps.release.outputs.release_tag }}
+          CONFIG_VERSION_NUMBER: ${{ steps.release.outputs.version_number }}
         run: |
           cp build.sh upload.sh x-wrt/
           cd x-wrt

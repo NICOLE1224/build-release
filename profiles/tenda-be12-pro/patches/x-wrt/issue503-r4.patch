@@ -1,0 +1,893 @@
+diff --git a/include/kernel-defaults.mk b/include/kernel-defaults.mk
+index 9aee0502ead74d41b893893837776d12810c75ad..46629c15c555d1f71c314e6543f00c1829a61723 100644
+--- a/include/kernel-defaults.mk
++++ b/include/kernel-defaults.mk
+@@ -13,8 +13,8 @@ INITRAMFS_INIT_FILE := $(GENERIC_PLATFORM_DIR)/other-files/init
+ 
+ export HOST_EXTRACFLAGS=-I$(STAGING_DIR_HOST)/include
+ 
+-# defined in quilt.mk
+-Kernel/Patch:=$(Kernel/Patch/Default)
++# Targets may extend FILES_DIR after including target.mk.
++Kernel/Patch = $(Kernel/Patch/Default)
+ 
+ ifneq (,$(findstring .xz,$(LINUX_SOURCE)))
+   LINUX_CAT:=xzcat
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index e63a416fc00d296f4329bafb820a4eb6f3bdd170..c57134f9e0392088d28af2049390500fd4a2f972 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=1
++PKG_RELEASE:=4
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+@@ -325,6 +325,13 @@ define KernelPackage/mt7996e
+   AUTOLOAD:=$(call AutoProbe,mt7996e)
+ endef
+ 
++define KernelPackage/mt7996e/install
++	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/share/mt76 $(1)/etc/init.d
++	$(INSTALL_BIN) ./files/mt7992-tx-diag $(1)/usr/sbin/
++	$(INSTALL_DATA) ./files/mt7992-tx-watch.awk $(1)/usr/share/mt76/
++	$(INSTALL_BIN) ./files/mt7992-tx-diag.init $(1)/etc/init.d/mt7992-tx-diag
++endef
++
+ define KernelPackage/mt7990-firmware
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT7990 firmware
+diff --git a/package/kernel/mt76/files/mt7992-tx-diag b/package/kernel/mt76/files/mt7992-tx-diag
+new file mode 100755
+index 0000000000000000000000000000000000000000..46d603e991238d7c44627f9040022e8133969c46
+--- /dev/null
++++ b/package/kernel/mt76/files/mt7992-tx-diag
+@@ -0,0 +1,181 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++
++umask 077
++run=${MT7992_DIAG_RUN:-/var/run/mt7992-tx-diag}
++archive=${MT7992_DIAG_ARCHIVE:-/etc/mt7992-tx-diag}
++debugfs=${DEBUGFS:-/sys/kernel/debug}
++
++header() {
++	printf 'kernel=%s boot_id=%s\n' "$(uname -r)" "$(cat /proc/sys/kernel/random/boot_id)"
++}
++
++sample() {
++	local node phy wed found=0 up rest
++	read -r up rest < /proc/uptime
++	printf 'time=%s uptime_s=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${up%.*}"
++	for node in "$debugfs"/ieee80211/phy*/mt76/tx_stall; do
++		[ -r "$node" ] || continue
++		phy=${node%/mt76/tx_stall}
++		printf 'phy=%s\n' "${phy##*/}"
++		if cat "$node"; then found=1; else echo 'state=read_error'; fi
++	done
++	if [ "$found" = 0 ]; then
++		echo 'state=unavailable'
++		return 1
++	fi
++
++	for node in "$debugfs"/wed*/txinfo; do
++		[ -r "$node" ] || continue
++		wed=${node%/txinfo}
++		awk -v wed="${wed##*/}" '
++			$1 ~ /^WED_(TX|WPDMA_TX|RX)_MIB\([01]\)$/ ||
++			($1 ~ /^WED_(WPDMA_)?RING_(TX|RX)\([01]\)$/ && $2 ~ /^[CD]IDX$/) {
++				if (!seen++) printf "wed=%s", wed
++				printf " %s%s=0x%s", $1, NF == 3 ? "_" $2 : "", $NF
++			}
++			END { if (seen) print ""; else print "wed=" wed " state=no_counters" }
++		' "$node" || echo "wed=${wed##*/} state=read_error"
++	done
++}
++
++system_log() {
++	logread -l 500 2>/dev/null | grep -Ei 'hostapd|mt799[26]|mt76|WED|tx-diag' | tail -n 100 | cut -c1-512
++}
++
++# The filenames contain zero-padded monotonic time buckets. A clock correction
++# cannot reorder them. An open file remains readable across rotation.
++trim() {
++	local keep=$1
++	shift
++	while [ "$#" -gt "$keep" ]; do
++		rm -f "$1"
++		shift
++	done
++}
++
++save_event() {
++	local id=$1 phase=$2 group=$3 base family=event prefix='' owner=peer
++	local source='' last=-21600 persist=0 state="$run/flash-id"
++	base="$run/event.$(printf '%010d' "$id")"
++	if [ "$group" != peer ]; then
++		family=multi
++		prefix=multi-
++		state="$run/multi-flash-id"
++		base="$run/multi.$(printf '%010d' "$id").$group"
++	fi
++	[ ! -r "$state" ] || read -r last owner < "$state"
++	if [ "$phase" = detected ] && [ "$((id - last))" -ge 21600 ]; then
++		persist=1
++	elif [ "$id" = "$last" ] && [ "$group" = "${owner:-peer}" ]; then
++		persist=1
++	fi
++	if [ "$group" != peer ] && [ "$phase" != detected ]; then
++		source="$base.gz"
++		if [ ! -f "$source" ]; then
++			[ "$persist" = 1 ] || return 0
++			source="$archive/${prefix}latest.gz"
++			[ -f "$source" ] || return 0
++		fi
++	fi
++	set -- "$run"/recent.*
++	while [ "$#" -gt 3 ]; do shift; done
++	{
++		if [ -n "$source" ]; then
++			gzip -dc "$source"
++			[ "$phase" != ended ] || cat "$run/event-end.$group"
++		else
++			cat "$run/boot" "$run/event-info.$group"
++		fi
++		echo "capture=$phase"
++		if [ "$phase" = followup ] && [ -n "$source" ]; then
++			awk -v after="$id" '/^time=/ { t=$2; sub(/^uptime_s=/, "", t); keep=(t+0 > after) } keep' "$@"
++		else
++			cat "$@"
++		fi
++		echo '--- wireless system log ---'
++		system_log
++	} | gzip -c > "$base.tmp" && mv "$base.tmp" "$base.gz" || return 1
++	# A peer-only event cannot use the multi-peer flash or RAM slots.
++	if [ "$persist" = 1 ]; then
++		if ! persist_event "$base" "$prefix" "$phase"; then
++			trim 2 "$run"/"$family".*.gz
++			return 1
++		fi
++		printf '%s %s\n' "$id" "$group" > "$state"
++	fi
++	trim 2 "$run"/"$family".*.gz
++}
++
++persist_event() {
++	local base=$1 prefix=$2 phase=$3
++	mkdir -p "$archive" && cp "$base.gz" "$archive/.new.gz" || return 1
++	if [ "$phase" = detected ] && [ -f "$archive/${prefix}latest.gz" ]; then
++		mv -f "$archive/${prefix}latest.gz" "$archive/${prefix}previous.gz" || return 1
++	fi
++	mv -f "$archive/.new.gz" "$archive/${prefix}latest.gz"
++}
++
++report() {
++	local file saved dup
++	echo '=== saved incidents ==='
++	set -- "$archive"/previous.gz "$archive"/latest.gz "$archive"/multi-previous.gz "$archive"/multi-latest.gz
++	for file in "$@" "$run"/event.*.gz "$run"/multi.*.gz; do
++		[ -f "$file" ] || continue
++		dup=0
++		case "$file" in
++			"$run"/*)
++				for saved in "$@"; do
++					[ -f "$saved" ] && cmp -s "$file" "$saved" && dup=1
++				done ;;
++		esac
++		[ "$dup" = 1 ] || gzip -dc "$file"
++	done
++	echo '=== current boot, minute history ==='
++	header
++	for file in "$run"/hour.*; do [ ! -f "$file" ] || cat "$file"; done
++	echo '=== recent two-second samples ==='
++	for file in "$run"/recent.*; do [ ! -f "$file" ] || cat "$file"; done
++	echo '=== recent wireless system log ==='
++	system_log
++}
++
++case "${1-}" in
++	--watch)
++		mkdir -p "$run" || exit 1
++		header > "$run/boot" || exit 1
++		exec awk -v dir="$run" -v control="$0" -v stream="$0 --stream" -f /usr/share/mt76/mt7992-tx-watch.awk ;;
++	--stream)
++		while :; do
++			sample
++			echo end_sample || exit 1
++			sleep 2
++		done ;;
++	--trim)
++		trim 12 "$run"/recent.*
++		trim 25 "$run"/hour.*
++		exit 0 ;;
++	--save-event)
++		[ "$#" = 4 ] || exit 2
++		case "$2" in ''|*[!0-9]*) exit 2 ;; esac
++		case "$4" in
++			peer) ;;
++			multi-phy*-b[012])
++				phy_id=${4#multi-phy}
++				case "${phy_id%-b?}" in ''|*[!0-9]*) exit 2 ;; esac ;;
++			*) exit 2 ;;
++		esac
++		case "$3" in detected|followup|ended) save_event "$2" "$3" "$4"; exit $? ;; *) exit 2 ;; esac ;;
++	--report)
++		report; exit $? ;;
++esac
++
++[ "$#" -le 1 ] || exit 2
++interval=${1-1}
++case "$interval" in
++	--once) header; sample; exit $? ;;
++	''|0*|*[!0-9]*) echo 'Usage: mt7992-tx-diag [--report | --once | seconds]' >&2; exit 2 ;;
++esac
++
++header
++while :; do sample; sleep "$interval"; done
+diff --git a/package/kernel/mt76/files/mt7992-tx-diag.init b/package/kernel/mt76/files/mt7992-tx-diag.init
+new file mode 100755
+index 0000000000000000000000000000000000000000..555c2ad8d6bcf07c8ecfb9c1940027feca330c3b
+--- /dev/null
++++ b/package/kernel/mt76/files/mt7992-tx-diag.init
+@@ -0,0 +1,15 @@
++#!/bin/sh /etc/rc.common
++# SPDX-License-Identifier: GPL-2.0-only
++
++START=23
++USE_PROCD=1
++
++start_service() {
++	# On the BE12 Pro the PCI radio may still be probing during early boot.
++	[ "$(board_name)" = "tenda,be12-pro" ] ||
++		grep -qsx 'PCI_ID=14C3:7992' /sys/bus/pci/devices/*/uevent || return 0
++	procd_open_instance
++	procd_set_param command /usr/sbin/mt7992-tx-diag --watch
++	procd_set_param respawn
++	procd_close_instance
++}
+diff --git a/package/kernel/mt76/files/mt7992-tx-watch.awk b/package/kernel/mt76/files/mt7992-tx-watch.awk
+new file mode 100644
+index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c8fd6f921
+--- /dev/null
++++ b/package/kernel/mt76/files/mt7992-tx-watch.awk
+@@ -0,0 +1,311 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# Input is the same driver snapshot used by --once, followed by end_sample.
++BEGIN {
++	last_alert = -600
++	oldest = suspect_age = clear_at = -1
++	seq = 1
++	samples_ready = max_packets = 0
++	if (stream) {
++		while ((stream | getline) > 0)
++			consume()
++		close(stream)
++		exit 1
++	}
++}
++
++function notify_log(line, cmd) {
++	cmd = "logger -t mt7992-tx-diag"
++	print line | cmd
++	close(cmd)
++}
++
++function save_event(group, id, phase) {
++	if (system(control " --save-event " id " " phase " " group) != 0)
++		notify_log("could not save " phase " " group " uptime_s=" id)
++}
++
++function start_event(group, message,   file) {
++	notify_log("possible TX stall " message)
++	file = dir "/event-info." group
++	print "possible TX stall", wall, "uptime_s=" now, message > file
++	close(file)
++	pending_at[group] = now
++	save_event(group, now, "detected")
++}
++
++function end_multi(b, group, reason,   message, file) {
++	message = "multi-peer observation ended radio=" b " start_s=" multi_start[b] " uptime_s=" now " reason=" reason
++	notify_log(message)
++	file = dir "/event-end." group
++	print message, wall > file
++	close(file)
++	save_event(group, multi_start[b], "ended")
++	delete pending_at[group]
++	delete multi_start[b]
++	delete clear_since[b]
++}
++
++# Track each radio independently. More than one AC on a station still counts
++# as one peer. Traffic on another BSS may continue throughout an incident.
++function multi_event(b,   group, message, queued, elapsed, delta, context) {
++	group = radio_group[b]
++	context = radio[b] "/" reset_gen[b]
++	if (group && (b in multi_start) && (last_context[b] != context || !radio_up[b]))
++		end_multi(b, group, "radio_context_changed")
++	if (!group || !running[b]) {
++		delete clear_since[b]
++		delete quiet_since[b]
++		delete last_radio[b]
++		return
++	}
++	queued = fixed_peers[b] >= 2 && filling[b]
++	elapsed = now - last_radio[b]
++	delta = successes[b] - last_success[b]
++	# Firmware samples counters periodically. Allow isolated successful
++	# MPDUs, but require a sustained lull alongside an accumulating backlog.
++	if (!queued || !(b in last_radio) || elapsed <= 0 || elapsed > 5 ||
++	    last_context[b] != context || delta < 0 || delta > elapsed)
++		delete quiet_since[b]
++	else if (!(b in quiet_since))
++		quiet_since[b] = last_radio[b]
++	if (queued && ((b in multi_start) || ((b in quiet_since) && now - quiet_since[b] >= 20))) {
++		delete clear_since[b]
++		if (!(b in multi_start)) {
++			message = "scope=multi-peer radio=" b " peers=" fixed_peers[b] " bss=" bss_list[b] " quiet_s=" (now - quiet_since[b]) " ampdu_success=" successes[b] " example={" example[b] "}"
++			start_event(group, message)
++			multi_start[b] = now
++		}
++	} else if (b in multi_start) {
++		# A missed read resets queue ages. Allow a fresh eight-second
++		# observation before declaring that the fixed heads cleared.
++		if (!(b in clear_since) || elapsed > 5)
++			clear_since[b] = now
++		if (now - clear_since[b] >= 12 && now - multi_start[b] >= 30)
++			end_multi(b, group, "fixed_heads_cleared")
++	}
++	last_radio[b] = now
++	last_success[b] = successes[b]
++	last_context[b] = context
++}
++
++function minute_history(   file, line) {
++	file = sprintf("%s/hour.%010d", dir, int(minute / 60))
++	line = minute_last " samples=" samples " ready=" samples_ready " max_packets=" max_packets
++	if (peak != "")
++		line = line " peak={" peak "}"
++	print line "\nminute_sample\n" minute_raw >> file
++	close(file)
++	if (minute % 5 == 0)
++		notify_log(line)
++}
++
++function finish_sample(   file, i, key, group, summary, current_minute, bucket, detail) {
++	summary = wall " uptime_s=" now
++	for (i = 1; i <= nband; i++) {
++		key = band_order[i]
++		summary = summary " " key "[MHz,sta,attempt,ack,rx]=" radio[key] "," (peers[key]+0) "," counters[key]
++	}
++	if (!nband)
++		summary = summary " state=" (status == "" ? "unavailable" : status)
++	summary = substr(summary, 1, 900)
++
++	current_minute = int(now / 60)
++	if (samples && current_minute != minute) {
++		minute_history()
++		samples = samples_ready = max_packets = 0
++		peak = ""
++		peak_age = -1
++		peak_depth = 0
++	}
++	minute = current_minute
++	minute_last = summary
++	samples++
++	if (ready) samples_ready++
++	if (depth > max_packets) max_packets = depth
++	# Preserve one detailed sample every minute, even without an alarm.
++	# Prefer the longest fixed head so short episodes survive the fast ring.
++	if (peak == "" || (observed != "" && (oldest > peak_age || (oldest == peak_age && observed_depth >= peak_depth)))) {
++		minute_raw = raw
++		if (length(raw) > 4096 || omitted)
++			minute_raw = substr(raw, 1, 4096) "\n[minute sample truncated]\n" radio_detail
++		if (observed != "") {
++			peak = observed
++			peak_age = oldest
++			peak_depth = observed_depth
++		}
++	}
++
++	bucket = int(now / 30)
++	file = sprintf("%s/recent.%010d", dir, bucket)
++	detail = raw
++	if (omitted) detail = detail "[sample truncated; queue analysis continued]\n" radio_detail
++	if (observed != "") detail = detail "queue_observation " observed "\n"
++	printf "%s", detail >> file
++	close(file)
++	if (!written || bucket != last_bucket) {
++		system(control " --trim")
++		last_bucket = bucket
++		written = 1
++	}
++
++	for (group in pending_at)
++		if (now - pending_at[group] >= 30) {
++			save_event(group, pending_at[group], "followup")
++			delete pending_at[group]
++		}
++	for (i = 1; i <= nband; i++)
++		multi_event(band_order[i])
++	if (suspect != "" && !(suspect_band in multi_start)) {
++		clear_at = -1
++		if (!active && now - last_alert >= 600) {
++			start_event("peer", suspect " scope=peer")
++			last_alert = now
++			active = 1
++		}
++	} else if (active && ready && !incomplete) {
++		if (clear_at < 0) clear_at = now
++		if (now - clear_at >= 6) {
++			# A disappeared queue can also mean the station left the BSS.
++			active = 0
++			clear_at = -1
++		}
++	} else if (active) {
++		clear_at = -1
++	}
++
++	for (key in last_seen) {
++		if (last_seen[key] != seq) {
++			delete last_seen[key]; delete since[key]; delete heads[key]; delete stamp[key]
++		}
++	}
++	for (key in awake_seq)
++		if (awake_seq[key] != seq) {
++			delete awake_seq[key]; delete awake_since[key]
++			delete first_tail[key]; delete first_depth[key]; delete grew[key]
++		}
++	delete band_order; delete radio; delete counters; delete running; delete radio_up; delete successes; delete reset_gen
++	delete peers; delete peer; delete awake; delete pause; delete identity
++	delete address; delete bss; delete radio_group; delete counted_peer
++	delete fixed_peers; delete filling; delete counted_bss; delete bss_list; delete example; delete example_depth
++	nband = ready = incomplete = omitted = depth = observed_depth = 0
++	status = raw = radio_detail = phy = observed = suspect = ""
++	oldest = suspect_age = -1
++	seq++
++}
++
++function queue_sample(   p, b, band, id, fid, head, packets, age, info, eligible, station, vif) {
++	if ($5 != "tail/head" || $6 != "fid" || $8 != "packets" || $9 !~ /^[0-9]+$/ || !$9)
++		return
++	split($7, fid, "/")
++	head = fid[2]
++	sub(/,$/, "", head)
++	if (head !~ /^0x[[:xdigit:]]+$/) return
++	packets = $9 + 0
++	if (packets > depth) depth = packets
++	p = phy "/" v["wcid"]
++	b = peer[p]
++	band = b
++	sub(/^.*\/b/, "", band)
++	# Include reset generation, link identity, channel, and queue identity.
++	id = p "/" v["ac"] "/" generation "/" b "/" identity[p]
++	if (!(id in last_seen) || last_seen[id] != seq - 1 || heads[id] != head || now - stamp[id] > 5)
++		since[id] = now
++	age = now - since[id]
++	last_seen[id] = seq; stamp[id] = now; heads[id] = head
++	info = "phy=" phy " band=" (b == "" ? "?" : band) " wcid=" v["wcid"] " ac=" v["ac"] " head=" head " tail=" fid[1] " packets=" packets " fixed_s=" age " mapped=" v["mapped"]
++	if (b != "") info = info " " pause[p]
++	if (age > oldest || (age == oldest && packets > observed_depth) || observed == "") {
++		observed = info
++		oldest = age
++		observed_depth = packets
++	}
++	eligible = v["mapped"] == 1 && b != "" && awake[p] && running[b]
++	# Ignore ordinary PS/TWT buffering. An awake peer with a DRR pause bit
++	# is relevant evidence. A band-wide A-MPDU counter can hide one stuck AC.
++	if (eligible) {
++		if (!(id in awake_seq) || awake_seq[id] != seq - 1 || since[id] == now) {
++			awake_since[id] = now
++			first_tail[id] = fid[1]
++			first_depth[id] = packets
++			grew[id] = 0
++		}
++		awake_seq[id] = seq
++		if (fid[1] != first_tail[id] || packets > first_depth[id]) grew[id] = 1
++		if (now - awake_since[id] < 8) return
++		station = b SUBSEP address[p]
++		if (!(station in counted_peer)) {
++			counted_peer[station] = 1
++			fixed_peers[b]++
++		}
++		vif = b SUBSEP bss[p]
++		if (!(vif in counted_bss)) {
++			counted_bss[vif] = 1
++			bss_list[b] = (bss_list[b] == "" ? "" : bss_list[b] ",") bss[p]
++		}
++		if (grew[id]) filling[b] = 1
++		if (packets > example_depth[b]) {
++			example[b] = info
++			example_depth[b] = packets
++		}
++		if (age > suspect_age) {
++			suspect = info
++			suspect_age = age
++			suspect_band = b
++		}
++	}
++}
++
++function consume(   i, eq, key, p) {
++	if ($0 == "end_sample") {
++		finish_sample()
++		return
++	}
++	if (length(raw) + length($0) < 12288)
++		raw = raw $0 "\n"
++	else
++		omitted = 1
++
++	delete v
++	for (i = 1; i <= NF; i++) {
++		eq = index($i, "=")
++		if (eq) v[substr($i, 1, eq-1)] = substr($i, eq+1)
++	}
++	if ($1 ~ /^time=/) {
++		wall = $1
++		now = v["uptime_s"] + 0
++	} else if ($1 ~ /^phy=/) {
++		phy = v["phy"]
++	} else if ($1 ~ /^(boot_ms|state)=/) {
++		status = v["state"]
++		if (status == "ready") ready = 1
++		else incomplete = 1
++		generation = v["wm_resets"] "/" v["wa_resets"]
++	} else if ($1 ~ /^band=/) {
++		key = phy "/b" v["band"]
++		if (phy ~ /^phy[0-9]+$/ && v["band"] ~ /^[0-2]$/)
++			radio_group[key] = "multi-" phy "-b" v["band"]
++		band_order[++nband] = key
++		radio[key] = v["freq"]
++		counters[key] = v["ampdu_attempts"] "," v["ampdu_success"] "," v["rx_mpdu"]
++		successes[key] = v["ampdu_success"] + 0
++		reset_gen[key] = generation
++		radio_up[key] = v["running"] == 1
++		running[key] = radio_up[key] && v["fw_offchannel"] == 0 && v["rdd_tx_paused"] == 0
++	} else if ($1 == "survey" || $1 == "mac_tx") {
++		radio_detail = radio_detail "radio_detail " phy " " $0 "\n"
++	} else if ($1 ~ /^sta=/) {
++		p = phy "/" v["wcid"]
++		key = phy "/b" v["band"]
++		peers[key]++
++		peer[p] = key
++		address[p] = v["sta"]
++		bss[p] = v["bss"]
++		identity[p] = v["sta"] "/" v["bss"] "/" v["link"] "/" v["aid"] "/" radio[key]
++		awake[p] = v["ps"] == "0" && v["twt_pause"] == "0"
++		pause[p] = "ps=" v["ps"] " twt_pause=" v["twt_pause"] " pause_ac=" v["pause_ac"]
++	} else if ($1 == "ple") {
++		queue_sample()
++	}
++}
++
++{ consume() }
+diff --git a/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch b/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f755dfdbc
+--- /dev/null
++++ b/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch
+@@ -0,0 +1,320 @@
++Subject: [PATCH] wifi: mt76: mt7996: expose MT7992 TX stall diagnostics
++
++Correlate a peer's PLE queue head with its band-selected DRR AC and TWT
++pause bits. Include host rings and the periodic MAC and firmware counters
++without clearing hardware counters or issuing an MCU query. Report the
++WCID and DRR operation when a per-station VoW command fails. Walk the
++hardware queue bitmap independently of the association list so a queued
++WCID remains visible after its host station is removed.
++
++The MT7992 station maps and selector follow MediaTek's mt7996_get_sta_pause
++implementation. The last 32 WCIDs use the same extension as the PLE empty
++maps. Serialize bank selection and restore the previous band.
++
++Link: https://github.com/x-wrt/x-wrt/issues/503
++diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
++index a39ceba..cdf7edd 100644
++--- a/mt7996/debugfs.c
+++++ b/mt7996/debugfs.c
++@@ -708,10 +708,12 @@ mt7996_pg_group_show(struct seq_file *s, const char *name, u32 group, u32 info)
++ 		   u32_get_bits(info, MT_PG_INFO_RSV_CNT));
++ }
++ 
+++#define MT7992_STA_MAP_GROUPS	17
+++
++ static unsigned int
++ mt7996_ple_sta_cr_num(struct mt7996_dev *dev)
++ {
++-	return is_mt7996(&dev->mt76) ? 34 : 17;
+++	return is_mt7996(&dev->mt76) ? 34 : MT7992_STA_MAP_GROUPS;
++ }
++ 
++ static unsigned int
++@@ -726,13 +728,25 @@ mt7996_ple_sta_cr(struct mt7996_dev *dev, unsigned int n)
++ 	return n;
++ }
++ 
+++struct mt7992_drr_group {
+++	u32 paused[IEEE80211_NUM_ACS];
+++	u32 twt;
+++};
+++
+++struct mt7996_sta_queue_dump {
+++	struct seq_file *s;
+++	struct mt7996_phy *phy;
+++	const struct mt7992_drr_group *drr;
+++};
+++
++ static void
++ mt7996_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
++ {
+++	struct mt7996_sta_queue_dump *dump = data;
++ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++ 	struct mt7996_vif *mvif = msta->vif;
++ 	struct ieee80211_link_sta *link_sta;
++-	struct seq_file *s = data;
+++	struct seq_file *s = dump->s;
++ 	struct ieee80211_vif *vif;
++ 	unsigned int link_id;
++ 
++@@ -755,7 +769,7 @@ mt7996_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
++ 		phy = mt7996_vif_link_phy(container_of(mlink,
++ 						       struct mt7996_vif_link,
++ 						       mt76));
++-		if (!phy)
+++		if (!phy || (dump->phy && phy != dump->phy))
++ 			continue;
++ 
++ 		msta_link = mt7996_sta_link(msta, link_id);
++@@ -763,6 +777,32 @@ mt7996_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
++ 			continue;
++ 
++ 		wlan_idx = msta_link->wcid.idx;
+++		if (dump->phy) {
+++			struct mt76_wcid *wcid = &msta_link->wcid;
+++			unsigned int n = wlan_idx / 32;
+++
+++			seq_printf(s, "sta=%pM band=%u link=%u bss=%u omac=%u wmm=%u wcid=%u aid=%u he=%u ps=%u tx_retries=%u",
+++				   sta->addr, phy->mt76->band_idx, link_id,
+++				   mlink->idx, mlink->omac_idx, mlink->wmm_idx,
+++				   wlan_idx, sta->aid, link_sta->he_cap.has_he,
+++				   test_bit(MT_WCID_FLAG_PS, &wcid->flags),
+++				   READ_ONCE(wcid->stats.tx_retries));
+++			if (n < MT7992_STA_MAP_GROUPS) {
+++				u32 bit = BIT(wlan_idx % 32);
+++				u8 paused = 0;
+++
+++				for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
+++					if (dump->drr[n].paused[ac] & bit)
+++						paused |= BIT(ac);
+++				seq_printf(s, " pause_ac=0x%x twt_pause=%u", paused,
+++					   !!(dump->drr[n].twt & bit));
+++			}
+++			if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed))
+++				seq_printf(s, " fw_tx_msdu=%u", READ_ONCE(wcid->stats.tx_packets));
+++			seq_putc(s, '\n');
+++			continue;
+++		}
+++
++ 		cr = mt7996_ple_sta_cr(phy->dev, wlan_idx / 32);
++ 		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
++ 			struct mt7996_hw_queue q = {
++@@ -787,6 +827,7 @@ mt7996_sta_hw_queue_read(void *data, struct ieee80211_sta *sta)
++ static int
++ mt7996_hw_queues_show(struct seq_file *s, void *data)
++ {
+++	struct mt7996_sta_queue_dump dump = { .s = s };
++ 	struct mt7996_dev *dev = s->private;
++ 
++ 	seq_puts(s, "PLE page info:\n");
++@@ -799,7 +840,7 @@ mt7996_hw_queues_show(struct seq_file *s, void *data)
++ 	mt7996_fl_queues_show(s, dev, false, mt7996_ple_queues,
++ 			      mt76_rr(dev, MT_FL_Q_EMPTY));
++ 	ieee80211_iterate_stations_atomic(dev->mphy.hw,
++-					  mt7996_sta_hw_queue_read, s);
+++					  mt7996_sta_hw_queue_read, &dump);
++ 
++ 	seq_puts(s, "PSE non-empty queue info:\n");
++ 	mt7996_fl_queues_show(s, dev, true, mt7996_pse_queues,
++@@ -812,6 +853,132 @@ mt7996_hw_queues_show(struct seq_file *s, void *data)
++ 
++ DEFINE_SHOW_ATTRIBUTE(mt7996_hw_queues);
++ 
+++static void
+++mt7992_read_drr(struct mt7996_dev *dev, u8 band, struct mt7992_drr_group *drr)
+++{
+++	u32 saved = mt76_get_field(dev, MT7992_DRR_SBRR, MT7992_DRR_SBRR_BAND);
+++	unsigned int n, ac;
+++
+++	lockdep_assert_held(&dev->mt76.mutex);
+++	if (band != saved)
+++		mt76_rmw_field(dev, MT7992_DRR_SBRR, MT7992_DRR_SBRR_BAND, band);
+++	for (n = 0; n < MT7992_STA_MAP_GROUPS; n++) {
+++		unsigned int cr = mt7996_ple_sta_cr(dev, n);
+++
+++		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
+++			drr[n].paused[ac] = mt76_rr(dev, MT7992_DRR_STA_PAUSE(ac, cr));
+++		drr[n].twt = mt76_rr(dev, MT7992_DRR_TWT_STA_MAP(cr));
+++	}
+++	if (band != saved)
+++		mt76_rmw_field(dev, MT7992_DRR_SBRR, MT7992_DRR_SBRR_BAND, saved);
+++}
+++
+++static void
+++mt7992_tx_stall_queues(struct seq_file *s, struct mt7996_dev *dev)
+++{
+++	unsigned int ac, group, bit;
+++
+++	/* A WCID can still have queued frames after its peer has gone. */
+++	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+++		struct mt7996_hw_queue q = { .pid = MT_QUEUE_PORT_LMAC, .qid = ac };
+++
+++		for (group = 0; group < mt7996_ple_sta_cr_num(dev); group++) {
+++			unsigned int cr = mt7996_ple_sta_cr(dev, group);
+++			unsigned long empty = mt76_rr(dev, MT_PLE_AC_QEMPTY(ac, cr));
+++
+++			for_each_clear_bit(bit, &empty, 32) {
+++				u16 idx = group * 32 + bit;
+++
+++				seq_printf(s, "ple wcid=%u ac=%u mapped=%u ", idx, ac,
+++					   !!rcu_access_pointer(dev->mt76.wcid[idx]));
+++				mt7996_fl_queue_show(s, dev, false, &q, idx);
+++				seq_putc(s, '\n');
+++			}
+++		}
+++	}
+++}
+++
+++static int
+++mt7992_tx_stall_show(struct seq_file *s, void *data)
+++{
+++	struct mt7992_drr_group drr[MT7992_STA_MAP_GROUPS];
+++	struct mt7996_sta_queue_dump dump = { .s = s, .drr = drr };
+++	struct mt7996_dev *dev = s->private;
+++	struct mt7996_phy *phy;
+++	u32 pages;
+++
+++	seq_printf(s, "boot_ms=%llu ", div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
+++	if (!mutex_trylock(&dev->mt76.mutex)) {
+++		seq_puts(s, "state=busy\n");
+++		return 0;
+++	}
+++
+++	if (!READ_ONCE(dev->recovery.hw_init_done) ||
+++	    READ_ONCE(dev->recovery.hw_full_reset) ||
+++	    test_bit(MT76_RESET, &dev->mphy.state) ||
+++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
+++	    test_bit(MT76_REMOVED, &dev->mphy.state)) {
+++		seq_puts(s, "state=unavailable\n");
+++		goto out;
+++	}
+++
+++	pages = mt76_rr(dev, MT_PLE_FREEPG_CNT);
+++	seq_printf(s, "state=ready wed=%u wed_hif2=%u tokens=%u ple_free=%u ple_ffa=%u wm_resets=%u wa_resets=%u bmc_base=%u\n",
+++		   !!mtk_wed_device_active(&dev->mt76.mmio.wed),
+++		   !!mtk_wed_device_active(&dev->mt76.mmio.wed_hif2),
+++		   READ_ONCE(dev->mt76.token_count),
+++		   u32_get_bits(pages, MT_FREEPG_CNT_FREE),
+++		   u32_get_bits(pages, MT_FREEPG_CNT_FFA),
+++		   READ_ONCE(dev->recovery.wm_reset_count),
+++		   READ_ONCE(dev->recovery.wa_reset_count), MT7996_WTBL_RESERVED);
+++
+++	mt7996_for_each_phy(dev, phy) {
+++		struct mt76_phy *mphy = phy->mt76;
+++		struct mt76_channel_state *survey = mphy->chan_state;
+++		struct mt76_queue *q = mphy->q_tx[MT_TXQ_BE];
+++		struct ieee80211_channel *chan = mphy->chandef.chan;
+++		bool running = test_bit(MT76_STATE_RUNNING, &mphy->state);
+++		u32 arb;
+++
+++		/* Use the MAC worker's totals. The hardware MIBs clear on read. */
+++		seq_printf(s, "band=%u freq=%u running=%u fw_offchannel=%u rdd_tx_paused=%u",
+++			   mphy->band_idx, chan ? chan->center_freq : 0, running,
+++			   phy->fw_offchannel, phy->rdd_tx_paused);
+++		seq_printf(s, " ampdu_attempts=%u ampdu_success=%u rx_mpdu=%u\n",
+++			   phy->mib.tx_mpdu_attempts_cnt, phy->mib.tx_mpdu_success_cnt,
+++			   phy->mib.rx_mpdu_cnt);
+++		if (q)
+++			seq_printf(s, "host_tx band=%u queued=%d head=%u tail=%u blocked=%u\n",
+++				   mphy->band_idx, READ_ONCE(q->queued), READ_ONCE(q->head),
+++				   READ_ONCE(q->tail), READ_ONCE(q->blocked));
+++		if (!running)
+++			continue;
+++
+++		/* chan_state and the MIB totals are updated by the MAC worker
+++		 * under the same mutex. Do not issue a survey MCU request here.
+++		 */
+++		if (survey)
+++			seq_printf(s, "survey band=%u active_us=%llu busy_us=%llu tx_us=%llu rx_us=%llu bss_rx_us=%llu\n",
+++				   mphy->band_idx, survey->cc_active, survey->cc_busy,
+++				   survey->cc_tx, survey->cc_rx, survey->cc_bss_rx);
+++		arb = mt76_rr(dev, MT_ARB_SCR(mphy->band_idx));
+++		seq_printf(s, "mac_tx band=%u arb_tx_disabled=%u rts=%u rts_retries=%u ba_miss=%u ack_fail=%u\n",
+++			   mphy->band_idx, !!(arb & MT_ARB_SCR_TX_DISABLE),
+++			   phy->mib.rts_cnt, phy->mib.rts_retries_cnt,
+++			   phy->mib.ba_miss_cnt, phy->mib.ack_fail_cnt);
+++		mt7992_read_drr(dev, mphy->band_idx, drr);
+++		dump.phy = phy;
+++		ieee80211_iterate_stations_atomic(dev->mphy.hw,
+++						  mt7996_sta_hw_queue_read, &dump);
+++	}
+++	mt7992_tx_stall_queues(s, dev);
+++out:
+++	mutex_unlock(&dev->mt76.mutex);
+++	return 0;
+++}
+++
+++DEFINE_SHOW_ATTRIBUTE(mt7992_tx_stall);
+++
++ static int
++ mt7996_xmit_queues_show(struct seq_file *file, void *data)
++ {
++@@ -958,6 +1125,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
++ 	debugfs_create_file("xmit-queues", 0400, dir, dev,
++ 			    &mt7996_xmit_queues_fops);
++ 	debugfs_create_file("tx_stats", 0400, dir, dev, &mt7996_tx_stats_fops);
+++	if (is_mt7992(&dev->mt76))
+++		debugfs_create_file("tx_stall", 0400, dir, dev, &mt7992_tx_stall_fops);
++ 	debugfs_create_file("sys_recovery", 0600, dir, dev,
++ 			    &mt7996_sys_recovery_ops);
++ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
++@@ -1051,9 +1220,10 @@ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len)
++ static int
++ mt7996_queues_show(struct seq_file *s, void *data)
++ {
+++	struct mt7996_sta_queue_dump dump = { .s = s };
++ 	struct ieee80211_sta *sta = s->private;
++ 
++-	mt7996_sta_hw_queue_read(s, sta);
+++	mt7996_sta_hw_queue_read(&dump, sta);
++ 
++ 	return 0;
++ }
++diff --git a/mt7996/mcu.c b/mt7996/mcu.c
++index 1ccc273..e1b8ffa 100644
++--- a/mt7996/mcu.c
+++++ b/mt7996/mcu.c
++@@ -2893,6 +2893,7 @@ int mt7996_mcu_set_vow_drr_ctrl(struct mt7996_dev *dev, u8 band_idx,
++ 		.ctrl_id = cpu_to_le32(id),
++ 		.omac_idx = mvif ? mvif->omac_idx : 0,
++ 	};
+++	int ret;
++ 
++ 	switch (id) {
++ 	case VOW_DRR_CTRL_STA_ALL:
++@@ -2925,8 +2926,16 @@ int mt7996_mcu_set_vow_drr_ctrl(struct mt7996_dev *dev, u8 band_idx,
++ 		return -EINVAL;
++ 	}
++ 
++-	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
++-				 sizeof(req), true);
+++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW), &req,
+++				sizeof(req), true);
+++	if (ret && wcid && mvif && is_mt7992(&dev->mt76))
+++		dev_warn_ratelimited(dev->mt76.dev,
+++				     "VoW DRR ctrl=0x%x band=%u bss=%u omac=%u wmm=%u wcid=%u scope=%s weight=%u err=%d\n",
+++				     id, band_idx, mvif->idx, mvif->omac_idx,
+++				     mvif->wmm_idx, wcid->idx,
+++				     wcid == mvif->wcid ? "vif" : "peer", weight, ret);
+++
+++	return ret;
++ }
++ 
++ int mt7996_mcu_set_vow_feature_ctrl(struct mt7996_phy *phy)
++diff --git a/mt7996/regs.h b/mt7996/regs.h
++index 5ae4ccf..9da7fe5 100644
++--- a/mt7996/regs.h
+++++ b/mt7996/regs.h
++@@ -172,6 +172,12 @@ enum offs_rev {
++ #define MT_PLE_AC_QEMPTY(ac, n)			MT_PLE(0x600 + 0x100 * (ac) + ((n) << 2))
++ #define MT_PLE_AMSDU_PACK_MSDU_CNT(n)		MT_PLE(0x10e0 + ((n) << 2))
++ 
+++#define MT7992_DRR(ofs)				(0x820c8800 + (ofs))
+++#define MT7992_DRR_SBRR				MT7992_DRR(0xe0)
+++#define MT7992_DRR_SBRR_BAND			GENMASK(1, 0)
+++#define MT7992_DRR_TWT_STA_MAP(n)		MT7992_DRR(0x100 + 4 * (n))
+++#define MT7992_DRR_STA_PAUSE(ac, n)		MT7992_DRR(0x200 + 0x100 * (ac) + 4 * (n))
+++
++ #define MT_FREEPG_CNT_FFA			GENMASK(28, 16)
++ #define MT_FREEPG_CNT_FREE			GENMASK(12, 0)
++ #define MT_FREEPG_HEAD_TAIL_TAIL		GENMASK(28, 16)

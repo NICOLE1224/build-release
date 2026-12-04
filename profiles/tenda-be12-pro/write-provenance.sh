@@ -3,9 +3,9 @@ set -eu
 
 profile_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 builder_root=$(CDPATH='' cd -- "$profile_dir/../.." && pwd)
-source_root=${1:?usage: write-provenance.sh SOURCE_ROOT RELEASE_TAG OUTPUT}
-release_tag=${2:?usage: write-provenance.sh SOURCE_ROOT RELEASE_TAG OUTPUT}
-output=${3:?usage: write-provenance.sh SOURCE_ROOT RELEASE_TAG OUTPUT}
+source_root=${1:?usage: write-provenance.sh SOURCE_ROOT VERSION_NUMBER OUTPUT}
+version_number=${2:?usage: write-provenance.sh SOURCE_ROOT VERSION_NUMBER OUTPUT}
+output=${3:?usage: write-provenance.sh SOURCE_ROOT VERSION_NUMBER OUTPUT}
 
 # shellcheck disable=SC1091
 . "$profile_dir/sources.env"
@@ -25,7 +25,7 @@ mosdns_state="$source_root/.build-profile/tenda-be12-pro/mosdns.env"
 . "$mosdns_state"
 
 {
-	printf 'release_tag=%s\n' "$release_tag"
+	printf 'version_number=%s\n' "$version_number"
 	printf 'builder_url=%s\n' "$(git -C "$builder_root" config --get remote.origin.url)"
 	printf 'builder_commit=%s\n' "$(git -C "$builder_root" rev-parse HEAD)"
 	printf 'source_url=%s\n' 'https://github.com/x-wrt/x-wrt.git'
@@ -54,12 +54,7 @@ mosdns_state="$source_root/.build-profile/tenda-be12-pro/mosdns.env"
 	printf '\n[dropped_patches]\n'
 	printf 'hostapd %s sha256:%s\n' "$HOSTAPD_DROP_PATCH" "$HOSTAPD_DROP_PATCH_SHA256"
 	printf '\n[added_patches]\n'
-	printf 'mt76_base ptpt52/mt76 %s\n' "$MT7987_WED_MT76_VERSION"
-	printf 'mt76_patch_dir %s\n' "$MT7987_WED_MT76_PATCH_DIR"
-	for patch_file in "$profile_dir"/patches/mt76/*.patch; do
-		printf '%s %s sha256:%s\n' \
-			"$(basename "$(dirname "$patch_file")")" \
-			"${patch_file##*/}" \
-			"$(sha256sum "$patch_file" | awk '{print $1}')"
-	done
+	patch_file="$profile_dir/patches/x-wrt/$XWRT_DIAG_PATCH"
+	printf 'x-wrt %s sha256:%s\n' \
+		"$XWRT_DIAG_PATCH" "$(sha256sum "$patch_file" | awk '{print $1}')"
 } >"$output"

@@ -1,7 +1,9 @@
 # Tenda BE12 Pro profile
 
 This directory is the complete customization layer applied after cloning an
-official X-WRT release tag and installing its matching feeds.
+official X-WRT release tag and installing its matching feeds. On this test
+branch the source is a pinned commit instead; see
+[Issue #503 r4 source](#issue-503-r4-source-test-branch).
 
 - `config.seed` is the canonical `scripts/diffconfig.sh` output. It selects
   only the Tenda BE12 Pro device and the desired packages.
@@ -51,36 +53,37 @@ association and no MLO client completes the 4-way handshake. The BE12 Pro uses
 mt7996 and does not need the workaround. The removal is pinned by SHA-256; a
 changed or missing patch fails preparation so that the removal is reviewed.
 
-## MT7987 WED test patches
+## Issue #503 r4 source (test branch)
 
-Since 26.10_b202612011010, X-WRT carries its own port of the MT7987 WED v3.1
-and RRO support from OpenWrt pull request #26802: the kernel patch
-`980-net-ethernet-mtk_wed-add-MT7987-WED-v3.1-support.patch` and mt76
-patches 110-114 in `package/kernel/mt76/patches-mediatek-6.18`, on
-ptpt52/mt76 `20261227`. This test branch adds local fixes on top of that port.
+This test branch does not build an official tag. It builds the X-WRT master
+commit of the maintainer's issue #503 r4 test firmware
+(`XWRT_SOURCE_COMMIT` in `sources.env`, from x-wrt/build-release release
+`v26.10_b202612040033-issue503-r4`) with the version number that firmware
+reports, so the Wi-Fi stack matches r4:
 
-- `patches/mt76/115-...` is not part of the port. An mtk_eth FE reset, such as
-  one from the ADMA hang monitor, also resets WDMA. If mt76 restarts WED
-  before that reset finishes, WDMA is left unprogrammed and Wi-Fi RX stops.
-  The patch makes mt76 wait for the FE reset and requests a full Wi-Fi
-  recovery when it misses it.
-- `prepare.sh` copies `patches/mt76` into
-  `package/kernel/mt76/patches-mediatek-6.18`, the directory X-WRT's mt76
-  package uses for mediatek on Linux 6.18. It fails if X-WRT no longer carries
-  the port or moves to another mt76 version, so that the fixes are adapted
-  again.
+- mt76 `20261229`, which already contains the MT7987 WED v3.1 port, and X-WRT's
+  kernel patch `980-net-ethernet-mtk_wed-add-MT7987-WED-v3.1-support.patch`.
+  The earlier local WED fix 115 is not applied.
+- `patches/x-wrt/issue503-r4.patch` is the r4 diagnostics patch from that
+  release, unchanged and pinned by SHA-256. It adds the debugfs `tx_stall`
+  node to mt7996e and the `mt7992-tx-diag` sampler, which records continuously
+  and writes a report with `mt7992-tx-diag --report`. `prepare.sh` applies it
+  only to `XWRT_SOURCE_COMMIT` and fails on any other commit.
 
-The fix changes mt76 reset code that mt7915 shares. Treat this firmware as a
-test build. The workflow on this branch uploads it as an Actions artifact and
-does not publish a release.
+Our own packages and patches above are kept. The feeds still follow the heads
+named in the source's `feeds.conf.default`, so they can differ from the feeds
+r4 was built with.
+
+Treat this firmware as a test build. The workflow on this branch uploads it as
+an Actions artifact and does not publish a release.
 
 The `scheduled-follow-test` workflow on the default branch checks this branch
-four times a day. It starts a build with the newest X-WRT tag when that tag or
-the branch head differs from the last successful build; Sing-box and MosDNS
-updates alone do not start one. When X-WRT moves mt76 to another version or
-its defconfig changes the seed, the scheduled build fails before compiling
-until `patches/mt76`, `MT7987_WED_MT76_VERSION` or `config.seed` is updated
-here.
+four times a day. It starts a build when the newest X-WRT tag or the branch
+head differs from the last successful build; Sing-box and MosDNS updates alone
+do not start one. The tag only ends the run name: a new X-WRT tag rebuilds the
+same pinned source, which is the cue to review `XWRT_SOURCE_COMMIT`. When the
+seed drifts under `make defconfig`, the build fails before compiling until
+`config.seed` is updated here.
 
 On this firmware, 2.4 GHz unicast TX can stop inside the MT7992 firmware
 until the firmware is reloaded (openwrt/mt76#1195).
