@@ -65,6 +65,9 @@ reports, so the Wi-Fi stack matches r4:
   node to mt7996e and the `mt7992-tx-diag` sampler, which records continuously
   and writes a report with `mt7992-tx-diag --report`. `prepare.sh` applies it
   only to `XWRT_SOURCE_COMMIT` and fails on any other commit.
+- `config.seed` sets `# CONFIG_WIFI_SCRIPTS_UCODE is not set` so `wifi-scripts`
+  installs the legacy shell `mac80211.sh` and C `iwinfo`, matching X-WRT's
+  stock `config.mediatek-filogic` configs in the maintainer's r4 image.
 
 Our own packages and patches above are kept. The feeds still follow the heads
 named in the source's `feeds.conf.default`, so they can differ from the feeds
