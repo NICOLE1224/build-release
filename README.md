@@ -1,9 +1,9 @@
 # X-WRT firmware build definitions
 
 > **Test branch `test/x-wrt-follow`:** this branch builds the BE12 Pro from
-> the X-WRT source of the issue #503 r4 test firmware, with its diagnostics
-> patch and our own packages, as described in
-> [`profiles/tenda-be12-pro/README.md`](profiles/tenda-be12-pro/README.md#issue-503-r4-source-test-branch).
+> the X-WRT source of the issue #503 r7 test firmware, with its patch and our
+> own packages, as described in
+> [`profiles/tenda-be12-pro/README.md`](profiles/tenda-be12-pro/README.md#issue-503-r7-source-test-branch).
 > The default branch's `scheduled-follow-test` workflow starts it four times a
 > day when the newest X-WRT tag or this branch has changed. Its workflow uploads
 > an Actions artifact only and never publishes a release.

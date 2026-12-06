@@ -1,13 +1,13 @@
-# Test build of the X-WRT source of the issue #503 r4 test firmware
-# (XWRT_SOURCE_COMMIT in profiles/tenda-be12-pro/sources.env) with the r4
-# diagnostics patch and our own packages. The default branch's
+# Test build of the X-WRT source of the issue #503 r7 test firmware
+# (XWRT_SOURCE_COMMIT in profiles/tenda-be12-pro/sources.env) with the r7
+# patch and our own packages. The default branch's
 # scheduled-follow-test workflow starts it four times a day when the newest
 # X-WRT tag or this branch has changed. It publishes only an Actions artifact,
 # never a release, so it cannot replace the official BE12 Pro release assets.
 name: x-wrt-tenda-be12-pro-follow-test
 # The scheduler reads the X-WRT tag from the last word of the run name. The
 # source is pinned, so that tag only marks when the scheduler last checked.
-run-name: BE12 Pro follow test (pinned r4 source) ${{ inputs.release_tag || 'newest-tag' }}
+run-name: BE12 Pro follow test (pinned r7 source) ${{ inputs.release_tag || 'newest-tag' }}
 
 on:
   workflow_dispatch:

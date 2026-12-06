@@ -1,5 +1,5 @@
 diff --git a/include/kernel-defaults.mk b/include/kernel-defaults.mk
-index 9aee0502ead74d41b893893837776d12810c75ad..46629c15c555d1f71c314e6543f00c1829a61723 100644
+index 9aee0502ead..46629c15c55 100644
 --- a/include/kernel-defaults.mk
 +++ b/include/kernel-defaults.mk
 @@ -13,8 +13,8 @@ INITRAMFS_INIT_FILE := $(GENERIC_PLATFORM_DIR)/other-files/init
@@ -14,7 +14,7 @@ index 9aee0502ead74d41b893893837776d12810c75ad..46629c15c555d1f71c314e6543f00c18
  ifneq (,$(findstring .xz,$(LINUX_SOURCE)))
    LINUX_CAT:=xzcat
 diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
-index e63a416fc00d296f4329bafb820a4eb6f3bdd170..c57134f9e0392088d28af2049390500fd4a2f972 100644
+index e63a416fc00..e37e863a14a 100644
 --- a/package/kernel/mt76/Makefile
 +++ b/package/kernel/mt76/Makefile
 @@ -1,7 +1,7 @@
@@ -22,7 +22,7 @@ index e63a416fc00d296f4329bafb820a4eb6f3bdd170..c57134f9e0392088d28af2049390500f
  
  PKG_NAME:=mt76
 -PKG_RELEASE:=1
-+PKG_RELEASE:=4
++PKG_RELEASE:=7
  
  PKG_LICENSE:=BSD-3-Clause-Clear
  PKG_LICENSE_FILES:=
@@ -42,7 +42,7 @@ index e63a416fc00d296f4329bafb820a4eb6f3bdd170..c57134f9e0392088d28af2049390500f
    TITLE:=MediaTek MT7990 firmware
 diff --git a/package/kernel/mt76/files/mt7992-tx-diag b/package/kernel/mt76/files/mt7992-tx-diag
 new file mode 100755
-index 0000000000000000000000000000000000000000..46d603e991238d7c44627f9040022e8133969c46
+index 00000000000..46d603e9912
 --- /dev/null
 +++ b/package/kernel/mt76/files/mt7992-tx-diag
 @@ -0,0 +1,181 @@
@@ -229,7 +229,7 @@ index 0000000000000000000000000000000000000000..46d603e991238d7c44627f9040022e81
 +while :; do sample; sleep "$interval"; done
 diff --git a/package/kernel/mt76/files/mt7992-tx-diag.init b/package/kernel/mt76/files/mt7992-tx-diag.init
 new file mode 100755
-index 0000000000000000000000000000000000000000..555c2ad8d6bcf07c8ecfb9c1940027feca330c3b
+index 00000000000..555c2ad8d6b
 --- /dev/null
 +++ b/package/kernel/mt76/files/mt7992-tx-diag.init
 @@ -0,0 +1,15 @@
@@ -250,10 +250,10 @@ index 0000000000000000000000000000000000000000..555c2ad8d6bcf07c8ecfb9c1940027fe
 +}
 diff --git a/package/kernel/mt76/files/mt7992-tx-watch.awk b/package/kernel/mt76/files/mt7992-tx-watch.awk
 new file mode 100644
-index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c8fd6f921
+index 00000000000..0fed82687be
 --- /dev/null
 +++ b/package/kernel/mt76/files/mt7992-tx-watch.awk
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,372 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +# Input is the same driver snapshot used by --once, followed by end_sample.
 +BEGIN {
@@ -280,8 +280,15 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +		notify_log("could not save " phase " " group " uptime_s=" id)
 +}
 +
++function history_note(message,   file) {
++	file = sprintf("%s/hour.%010d", dir, int(now / 3600))
++	print message, wall, "uptime_s=" now >> file
++	close(file)
++}
++
 +function start_event(group, message,   file) {
 +	notify_log("possible TX stall " message)
++	history_note("incident_start group=" group " " message)
 +	file = dir "/event-info." group
 +	print "possible TX stall", wall, "uptime_s=" now, message > file
 +	close(file)
@@ -290,8 +297,9 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +}
 +
 +function end_multi(b, group, reason,   message, file) {
-+	message = "multi-peer observation ended radio=" b " start_s=" multi_start[b] " uptime_s=" now " reason=" reason
++	message = "multi-peer observation ended radio=" b " start_s=" multi_start[b] " uptime_s=" now " reason=" reason " peak_queued=" peak_queued[b] " queued=" (backlog[b]+0) " ampdu_success=" successes[b]
 +	notify_log(message)
++	history_note("incident_end group=" group " start_s=" multi_start[b] " reason=" reason " queued=" (backlog[b]+0))
 +	file = dir "/event-end." group
 +	print message, wall > file
 +	close(file)
@@ -299,14 +307,19 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +	delete pending_at[group]
 +	delete multi_start[b]
 +	delete clear_since[b]
++	delete peak_queued[b]
++	delete quiet_since[b]
 +}
 +
 +# Track each radio independently. More than one AC on a station still counts
 +# as one peer. Traffic on another BSS may continue throughout an incident.
-+function multi_event(b,   group, message, queued, elapsed, delta, context) {
++function multi_event(b,   group, message, queued, elapsed, delta, context, span, comparable) {
 +	group = radio_group[b]
 +	context = radio[b] "/" reset_gen[b]
-+	if (group && (b in multi_start) && (last_context[b] != context || !radio_up[b]))
++	elapsed = now - last_radio[b]
++	delta = successes[b] - last_success[b]
++	comparable = (b in last_radio) && elapsed > 0 && elapsed <= 5 && last_context[b] == context && delta >= 0
++	if (group && (b in multi_start) && (last_context[b] != context || !running[b] || delta < 0))
 +		end_multi(b, group, "radio_context_changed")
 +	if (!group || !running[b]) {
 +		delete clear_since[b]
@@ -315,31 +328,46 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +		return
 +	}
 +	queued = fixed_peers[b] >= 2 && filling[b]
-+	elapsed = now - last_radio[b]
-+	delta = successes[b] - last_success[b]
-+	# Firmware samples counters periodically. Allow isolated successful
-+	# MPDUs, but require a sustained lull alongside an accumulating backlog.
-+	if (!queued || !(b in last_radio) || elapsed <= 0 || elapsed > 5 ||
-+	    last_context[b] != context || delta < 0 || delta > elapsed)
-+		delete quiet_since[b]
-+	else if (!(b in quiet_since))
-+		quiet_since[b] = last_radio[b]
-+	if (queued && ((b in multi_start) || ((b in quiet_since) && now - quiet_since[b] >= 20))) {
-+		delete clear_since[b]
-+		if (!(b in multi_start)) {
-+			message = "scope=multi-peer radio=" b " peers=" fixed_peers[b] " bss=" bss_list[b] " quiet_s=" (now - quiet_since[b]) " ampdu_success=" successes[b] " example={" example[b] "}"
-+			start_event(group, message)
-+			multi_start[b] = now
-+		}
-+	} else if (b in multi_start) {
-+		# A missed read resets queue ages. Allow a fresh eight-second
-+		# observation before declaring that the fixed heads cleared.
-+		if (!(b in clear_since) || elapsed > 5)
++	if (b in multi_start) {
++		if (backlog[b] > peak_queued[b])
++			peak_queued[b] = backlog[b]
++		# PS transitions and a missed read can temporarily hide fixed
++		# heads. Look for actual discharge of this radio's mapped queues.
++		if (comparable && !queued && 4 * backlog[b] <= peak_queued[b] && delta > 4 * elapsed) {
++			end_multi(b, group, "backlog_drained")
++		} else if (!comparable || last_seq[b] != seq - 1 || fixed_peers[b] >= 2) {
++			delete clear_since[b]
++		} else if (!(b in clear_since)) {
 +			clear_since[b] = now
-+		if (now - clear_since[b] >= 12 && now - multi_start[b] >= 30)
-+			end_multi(b, group, "fixed_heads_cleared")
++			clear_success[b] = successes[b]
++		} else if (now - clear_since[b] >= 12) {
++			if (!backlog[b])
++				end_multi(b, group, "queues_empty")
++			else if (successes[b] - clear_success[b] > 4 * (now - clear_since[b]))
++				end_multi(b, group, "heads_moving")
++		}
++	} else if (!comparable || !queued) {
++		delete quiet_since[b]
++	} else {
++		# A few MPDUs can still get through in a burst while other
++		# queues stay stuck. Measure progress over the whole window.
++		if (!(b in quiet_since)) {
++			quiet_since[b] = last_radio[b]
++			quiet_success[b] = last_success[b]
++		}
++		span = now - quiet_since[b]
++		if (span >= 20) {
++			if (successes[b] - quiet_success[b] <= 4 * span) {
++				message = "scope=multi-peer radio=" b " peers=" fixed_peers[b] " bss=" bss_list[b] " quiet_s=" span " ampdu_success=" successes[b] " queued=" backlog[b] " example={" example[b] "}"
++				start_event(group, message)
++				multi_start[b] = now
++				peak_queued[b] = backlog[b]
++			}
++			delete quiet_since[b]
++		}
 +	}
 +	last_radio[b] = now
++	last_seq[b] = seq
 +	last_success[b] = successes[b]
 +	last_context[b] = context
 +}
@@ -353,6 +381,36 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +	close(file)
 +	if (minute % 5 == 0)
 +		notify_log(line)
++}
++
++# Flag unusable survey intervals without changing the driver's raw counters.
++function survey_sample(   b, context, elapsed, active, tx, busy, limit, note) {
++	b = phy "/b" v["band"]
++	context = radio[b] "/" reset_gen[b]
++	elapsed = now - survey_stamp[b]
++	if ((b in survey_stamp) && context == survey_context[b] && elapsed > 0 && elapsed <= 5) {
++		active = v["active_us"] - survey_active[b]
++		tx = v["tx_us"] - survey_tx[b]
++		busy = v["busy_us"] - survey_busy[b]
++		# The firmware and host update asynchronously. Allow two extra
++		# seconds before rejecting a physically impossible airtime delta.
++		limit = (elapsed + 2) * 1000000
++		if (active > limit) limit = active + 2000000
++		if (active < 0 || tx < 0 || busy < 0 || tx > limit || busy > limit) {
++			note = sprintf("survey_discontinuity radio=%s active_delta_us=%.0f tx_delta_us=%.0f busy_delta_us=%.0f", b, active, tx, busy)
++			radio_detail = radio_detail note "\n"
++			if (!(b in survey_note_minute) || survey_note_minute[b] != int(now / 60)) {
++				history_note(note)
++				survey_note_minute[b] = int(now / 60)
++			}
++			if (!omitted) raw = raw note "\n"
++		}
++	}
++	survey_stamp[b] = now
++	survey_context[b] = context
++	survey_active[b] = v["active_us"]
++	survey_tx[b] = v["tx_us"]
++	survey_busy[b] = v["busy_us"]
 +}
 +
 +function finish_sample(   file, i, key, group, summary, current_minute, bucket, detail) {
@@ -440,7 +498,7 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +			delete first_tail[key]; delete first_depth[key]; delete grew[key]
 +		}
 +	delete band_order; delete radio; delete counters; delete running; delete radio_up; delete successes; delete reset_gen
-+	delete peers; delete peer; delete awake; delete pause; delete identity
++	delete peers; delete peer; delete awake; delete pause; delete identity; delete backlog
 +	delete address; delete bss; delete radio_group; delete counted_peer
 +	delete fixed_peers; delete filling; delete counted_bss; delete bss_list; delete example; delete example_depth
 +	nband = ready = incomplete = omitted = depth = observed_depth = 0
@@ -460,6 +518,8 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +	if (packets > depth) depth = packets
 +	p = phy "/" v["wcid"]
 +	b = peer[p]
++	if (b != "" && v["mapped"] == 1)
++		backlog[b] += packets
 +	band = b
 +	sub(/^.*\/b/, "", band)
 +	# Include reset generation, link identity, channel, and queue identity.
@@ -547,8 +607,9 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +		reset_gen[key] = generation
 +		radio_up[key] = v["running"] == 1
 +		running[key] = radio_up[key] && v["fw_offchannel"] == 0 && v["rdd_tx_paused"] == 0
-+	} else if ($1 == "survey" || $1 == "mac_tx") {
++	} else if ($1 == "survey" || $1 == "mac_tx" || $1 == "txcmd" || $1 == "txcmdq") {
 +		radio_detail = radio_detail "radio_detail " phy " " $0 "\n"
++		if ($1 == "survey") survey_sample()
 +	} else if ($1 ~ /^sta=/) {
 +		p = phy "/" v["wcid"]
 +		key = phy "/b" v["band"]
@@ -567,10 +628,10 @@ index 0000000000000000000000000000000000000000..d50ba89a4ac87d39741fa82bec380d2c
 +{ consume() }
 diff --git a/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch b/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch
 new file mode 100644
-index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f755dfdbc
+index 00000000000..f3e0f00612a
 --- /dev/null
 +++ b/package/kernel/mt76/patches/100-mt7996-add-mt7992-tx-stall-diagnostics.patch
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,365 @@
 +Subject: [PATCH] wifi: mt76: mt7996: expose MT7992 TX stall diagnostics
 +
 +Correlate a peer's PLE queue head with its band-selected DRR AC and TWT
@@ -584,9 +645,14 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 +implementation. The last 32 WCIDs use the same extension as the PLE empty
 +maps. Serialize bank selection and restore the previous band.
 +
++Record the per-band PLE TXCMD and native TXCMD queue-empty bitmaps, as
++in MediaTek's mt7996_show_txcmdq_info. These are live status registers.
++For each non-empty native TXCMD queue, use the same PLE query as the
++vendor driver to report its head FID, tail FID and packet count.
++
 +Link: https://github.com/x-wrt/x-wrt/issues/503
 +diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
-+index a39ceba..cdf7edd 100644
++index a39ceba..0d7b948 100644
 +--- a/mt7996/debugfs.c
 ++++ b/mt7996/debugfs.c
 +@@ -708,10 +708,12 @@ mt7996_pg_group_show(struct seq_file *s, const char *name, u32 group, u32 info)
@@ -689,7 +755,7 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 + 
 + 	seq_puts(s, "PSE non-empty queue info:\n");
 + 	mt7996_fl_queues_show(s, dev, true, mt7996_pse_queues,
-+@@ -812,6 +853,132 @@ mt7996_hw_queues_show(struct seq_file *s, void *data)
++@@ -812,6 +853,163 @@ mt7996_hw_queues_show(struct seq_file *s, void *data)
 + 
 + DEFINE_SHOW_ATTRIBUTE(mt7996_hw_queues);
 + 
@@ -711,6 +777,36 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 ++	}
 ++	if (band != saved)
 ++		mt76_rmw_field(dev, MT7992_DRR_SBRR, MT7992_DRR_SBRR_BAND, saved);
+++}
+++
+++static void
+++mt7992_tx_stall_txcmd(struct seq_file *s, struct mt7996_dev *dev, u8 band)
+++{
+++	const unsigned int n_ac = MT7996_MAX_WMM_SETS * IEEE80211_NUM_ACS;
+++	const unsigned int n_special = 5;
+++	u32 empty = mt76_rr(dev, MT7992_PLE_TXCMD_QEMPTY(band));
+++	u32 native = mt76_rr(dev, MT7992_PLE_NATIVE_TXCMD_QEMPTY(band));
+++	unsigned long pending = ~native;
+++	unsigned int bit;
+++
+++	seq_printf(s, "txcmd band=%u empty=0x%08x native_empty=0x%08x\n",
+++		   band, empty, native);
+++
+++	/* The PLE lookup indexes native TXCMD queues by band-specific QID.
+++	 * Each band has 16 WMM queues, then five separately numbered queues.
+++	 */
+++	for_each_set_bit(bit, &pending, n_ac + n_special) {
+++		struct mt7996_hw_queue q = { .pid = MT_QUEUE_PORT_LMAC };
+++
+++		if (bit < n_ac)
+++			q.qid = 0x40 + band * n_ac + bit;
+++		else
+++			q.qid = 0x70 + band * n_special + (bit - n_ac);
+++
+++		seq_printf(s, "txcmdq band=%u bit=%u qid=0x%02x ", band, bit, q.qid);
+++		mt7996_fl_queue_show(s, dev, false, &q, 0);
+++		seq_putc(s, '\n');
+++	}
 ++}
 ++
 ++static void
@@ -802,10 +898,11 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 ++				   mphy->band_idx, survey->cc_active, survey->cc_busy,
 ++				   survey->cc_tx, survey->cc_rx, survey->cc_bss_rx);
 ++		arb = mt76_rr(dev, MT_ARB_SCR(mphy->band_idx));
-++		seq_printf(s, "mac_tx band=%u arb_tx_disabled=%u rts=%u rts_retries=%u ba_miss=%u ack_fail=%u\n",
+++		seq_printf(s, "mac_tx band=%u arb_tx_disabled=%u rts=%u rts_retries=%u ba_miss=%u ack_fail=%u rts_ba_bss_slot=0 ack_fail_src=BFTFCR\n",
 ++			   mphy->band_idx, !!(arb & MT_ARB_SCR_TX_DISABLE),
 ++			   phy->mib.rts_cnt, phy->mib.rts_retries_cnt,
 ++			   phy->mib.ba_miss_cnt, phy->mib.ack_fail_cnt);
+++		mt7992_tx_stall_txcmd(s, dev, mphy->band_idx);
 ++		mt7992_read_drr(dev, mphy->band_idx, drr);
 ++		dump.phy = phy;
 ++		ieee80211_iterate_stations_atomic(dev->mphy.hw,
@@ -822,7 +919,7 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 + static int
 + mt7996_xmit_queues_show(struct seq_file *file, void *data)
 + {
-+@@ -958,6 +1125,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
++@@ -958,6 +1156,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
 + 	debugfs_create_file("xmit-queues", 0400, dir, dev,
 + 			    &mt7996_xmit_queues_fops);
 + 	debugfs_create_file("tx_stats", 0400, dir, dev, &mt7996_tx_stats_fops);
@@ -831,7 +928,7 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 + 	debugfs_create_file("sys_recovery", 0600, dir, dev,
 + 			    &mt7996_sys_recovery_ops);
 + 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
-+@@ -1051,9 +1220,10 @@ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len)
++@@ -1051,9 +1251,10 @@ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len)
 + static int
 + mt7996_queues_show(struct seq_file *s, void *data)
 + {
@@ -875,10 +972,19 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 + 
 + int mt7996_mcu_set_vow_feature_ctrl(struct mt7996_phy *phy)
 +diff --git a/mt7996/regs.h b/mt7996/regs.h
-+index 5ae4ccf..9da7fe5 100644
++index 5ae4ccf..72e6759 100644
 +--- a/mt7996/regs.h
 ++++ b/mt7996/regs.h
-+@@ -172,6 +172,12 @@ enum offs_rev {
++@@ -164,6 +164,8 @@ enum offs_rev {
++ #define MT_FL_Q2_CTRL_HEAD_FID			GENMASK(12, 0)
++ #define MT_FL_Q3_CTRL_PKT_NUM			GENMASK(12, 0)
++ 
+++#define MT7992_PLE_TXCMD_QEMPTY(band)		MT_PLE(0x378 + 0x10 * (band))
+++#define MT7992_PLE_NATIVE_TXCMD_QEMPTY(band)	MT_PLE(0x37c + 0x10 * (band))
++ #define MT_PLE_FREEPG_CNT			MT_PLE(0x3a0)
++ #define MT_PLE_FREEPG_HEAD_TAIL			MT_PLE(0x3a4)
++ #define MT_PLE_PG_HIF_GROUP			MT_PLE(0x00c)
++@@ -172,6 +174,12 @@ enum offs_rev {
 + #define MT_PLE_AC_QEMPTY(ac, n)			MT_PLE(0x600 + 0x100 * (ac) + ((n) << 2))
 + #define MT_PLE_AMSDU_PACK_MSDU_CNT(n)		MT_PLE(0x10e0 + ((n) << 2))
 + 
@@ -891,3 +997,49 @@ index 0000000000000000000000000000000000000000..f53a27c395cba6e778f81988ccd6cf1f
 + #define MT_FREEPG_CNT_FFA			GENMASK(28, 16)
 + #define MT_FREEPG_CNT_FREE			GENMASK(12, 0)
 + #define MT_FREEPG_HEAD_TAIL_TAIL		GENMASK(28, 16)
+diff --git a/package/kernel/mt76/patches/101-mt7996-set-station-quanta-after-firmware-rejects-unpause.patch b/package/kernel/mt76/patches/101-mt7996-set-station-quanta-after-firmware-rejects-unpause.patch
+new file mode 100644
+index 00000000000..ce912f73cd7
+--- /dev/null
++++ b/package/kernel/mt76/patches/101-mt7996-set-station-quanta-after-firmware-rejects-unpause.patch
+@@ -0,0 +1,40 @@
++Subject: [PATCH] wifi: mt76: mt7996: set station quanta after an unpause rejection
++
++On MT7992 the firmware can reject STA_PAUSE while associating a peer
++whose WCID was used on the other band. The same WCID accepts STA_ALL
++at that point. Returning early leaves the station's BSS group and
++airtime quanta unprogrammed by this update.
++
++Continue with STA_ALL when the MCU explicitly rejects the unpause.
++Keep the first error for the caller and stop on transport errors as
++before.
++
++diff --git a/mt7996/mcu.c b/mt7996/mcu.c
++--- a/mt7996/mcu.c
+++++ b/mt7996/mcu.c
++@@ -3060,15 +3060,18 @@ static int
++ mt7996_mcu_sta_init_vow(struct mt7996_dev *dev, struct mt76_vif_link *mvif,
++ 			struct mt76_wcid *wcid, u16 weight)
++ {
++-	int ret;
+++	int unpause_err, ret;
++ 
++-	ret = mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid, mvif,
++-					  VOW_DRR_CTRL_STA_PAUSE, 0);
++-	if (ret)
++-		return ret;
+++	unpause_err = mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid,
+++						  mvif, VOW_DRR_CTRL_STA_PAUSE, 0);
+++	if (unpause_err && unpause_err != -EREMOTEIO)
+++		return unpause_err;
+++
+++	/* MT7992 can accept the group and quanta after rejecting the unpause. */
+++	ret = mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid, mvif,
+++					  VOW_DRR_CTRL_STA_ALL, weight);
++ 
++-	return mt7996_mcu_set_vow_drr_ctrl(dev, mvif->band_idx, wcid, mvif,
++-					   VOW_DRR_CTRL_STA_ALL, weight);
+++	return unpause_err ? unpause_err : ret;
++ }
++ 
++ int mt7996_mcu_mld_reconf_stop_link(struct mt7996_dev *dev,

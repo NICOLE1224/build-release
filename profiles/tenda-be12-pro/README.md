@@ -3,7 +3,7 @@
 This directory is the complete customization layer applied after cloning an
 official X-WRT release tag and installing its matching feeds. On this test
 branch the source is a pinned commit instead; see
-[Issue #503 r4 source](#issue-503-r4-source-test-branch).
+[Issue #503 r7 source](#issue-503-r7-source-test-branch).
 
 - `config.seed` is the canonical `scripts/diffconfig.sh` output. It selects
   only the Tenda BE12 Pro device and the desired packages.
@@ -53,26 +53,31 @@ association and no MLO client completes the 4-way handshake. The BE12 Pro uses
 mt7996 and does not need the workaround. The removal is pinned by SHA-256; a
 changed or missing patch fails preparation so that the removal is reviewed.
 
-## Issue #503 r4 source (test branch)
+## Issue #503 r7 source (test branch)
 
 This test branch does not build an official tag. It builds the X-WRT master
-commit of the maintainer's issue #503 r4 test firmware
+commit of the maintainer's issue #503 r7 test firmware
 (`XWRT_SOURCE_COMMIT` in `sources.env`, from x-wrt/build-release release
-`v26.10_b202612040033-issue503-r4`) with the version number that firmware
-reports, so the Wi-Fi stack matches r4:
+`v26.10_b202612040033-issue503-r7`) with the version number that firmware
+reports, so the Wi-Fi stack matches r7:
 
 - mt76 `20261229`, which already contains the MT7987 WED v3.1 port, and X-WRT's
   kernel patch `980-net-ethernet-mtk_wed-add-MT7987-WED-v3.1-support.patch`.
   The earlier local WED fix 115 is not applied.
-- `patches/x-wrt/issue503-r4.patch` is the r4 diagnostics patch from that
-  release, unchanged and pinned by SHA-256. It adds the debugfs `tx_stall`
-  node to mt7996e and the `mt7992-tx-diag` sampler, which records continuously
-  and writes a report with `mt7992-tx-diag --report`. `prepare.sh` applies it
-  only to `XWRT_SOURCE_COMMIT` and fails on any other commit.
+- `patches/x-wrt/issue503-r7.patch` is the r7 patch from that release,
+  unchanged and pinned by SHA-256. It adds the debugfs `tx_stall` node to
+  mt7996e, including the TXCMD queue bitmaps and the head and tail FIDs of
+  non-empty TXCMD queues (`txcmdq` lines), and the `mt7992-tx-diag` sampler,
+  which records continuously and writes a report with
+  `mt7992-tx-diag --report`. It also adds mt76 patch 101: when the firmware
+  rejects the VoW unpause while a station associates, the driver still sets
+  the station's group and quanta instead of returning early. That part
+  changes driver behaviour. `prepare.sh` applies the patch only to
+  `XWRT_SOURCE_COMMIT` and fails on any other commit.
 
 Our own packages and patches above are kept. The feeds still follow the heads
 named in the source's `feeds.conf.default`, so they can differ from the feeds
-r4 was built with.
+r7 was built with.
 
 Treat this firmware as a test build. The workflow on this branch uploads it as
 an Actions artifact and does not publish a release.

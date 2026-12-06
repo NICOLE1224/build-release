@@ -136,7 +136,7 @@ apply_xwrt_diag_patch() {
 	patch_file="$profile_dir/patches/x-wrt/$XWRT_DIAG_PATCH"
 
 	[ "$(git -C "$source_root" rev-parse HEAD)" = "$XWRT_SOURCE_COMMIT" ] ||
-		die "X-WRT is not at $XWRT_SOURCE_COMMIT; re-check the r4 diagnostics patch"
+		die "X-WRT is not at $XWRT_SOURCE_COMMIT; re-check the issue #503 r7 patch"
 	[ "$(sha256sum "$patch_file" | awk '{print $1}')" = "$XWRT_DIAG_PATCH_SHA256" ] ||
 		die "$patch_file does not match XWRT_DIAG_PATCH_SHA256"
 	apply_patch "$source_root" "$patch_file"
