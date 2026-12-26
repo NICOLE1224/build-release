@@ -2,7 +2,7 @@ CONFIG_TARGET_mediatek=y
 CONFIG_TARGET_mediatek_filogic=y
 CONFIG_TARGET_MULTI_PROFILE=y
 CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tenda_be12-pro=y
-CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_tenda_be12-pro="airoha-en8811h-firmware apk-openssl bash ca-bundle curl dawn gre ip-bridge iptables-mod-dhcpmac iptables-mod-dnetmap jool-tools-netfilter kmod-bonding kmod-crypto-acompress kmod-crypto-cbc kmod-crypto-chacha20poly1305 kmod-crypto-deflate kmod-crypto-echainiv kmod-inet-diag kmod-ip6-vti kmod-ipsec kmod-ipsec4 kmod-ipsec6 kmod-ipt-dhcpmac kmod-ipt-dnetmap kmod-ip-vti kmod-jool-netfilter kmod-l2tp kmod-leds-gpio kmod-lib-zlib-deflate kmod-lib-zlib-inflate kmod-mt7992-firmware kmod-mt7996e kmod-nat46 kmod-ovpn-backports kmod-phy-airoha-en8811h kmod-phy-mediatek-2p5g kmod-pppol2tp kmod-xfrm-interface libcurl libgcrypt libgmp libgpg-error liblz4 liblzo libminiupnpc libnatpmp libnghttp2 libnl libnl-cli libnl-core libnl-genl libnl-nf libnl-route libopenssl libopenssl-conf libopenssl-devcrypto libopenssl-legacy libpcre2 libqrencode libreadline libssh2 libxml2 luci-app-dawn sing-box luci-app-mosdns luci-app-tailscale-community luci-app-usteer luci-app-zerotier luci-i18n-dashboard-zh-cn luci-i18n-dawn-zh-cn luci-i18n-tailscale-community-zh-cn luci-i18n-usteer-zh-cn luci-i18n-zerotier-zh-cn luci-mod-dashboard luci-nginx luci-proto-gre luci-proto-openvpn luci-proto-relay luci-proto-vti luci-proto-wireguard luci-proto-xfrm luci-theme-argon mt7987-2p5g-phy-firmware nginx-mod-luci nginx-mod-ubus nginx-ssl nginx-ssl-util openvpn-openssl ppp-mod-pppol2tp proto-bonding qrencode relayd tailscale tc-tiny uwsgi uwsgi-cgi-plugin uwsgi-luci-support uwsgi-syslog-plugin vti wireguard-tools wpad-openssl xfrm xl2tpd zerotier luci-app-wol luci-i18n-wol-zh-cn"
+CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_tenda_be12-pro="airoha-en8811h-firmware apk-openssl bash ca-bundle curl dawn gre ip-bridge iptables-mod-dhcpmac iptables-mod-dnetmap jool-tools-netfilter kmod-bonding kmod-crypto-acompress kmod-crypto-cbc kmod-crypto-chacha20poly1305 kmod-crypto-deflate kmod-crypto-echainiv kmod-inet-diag kmod-ip6-vti kmod-ipsec kmod-ipsec4 kmod-ipsec6 kmod-ipt-dhcpmac kmod-ipt-dnetmap kmod-ip-vti kmod-jool-netfilter kmod-l2tp kmod-leds-gpio kmod-lib-zlib-deflate kmod-lib-zlib-inflate kmod-mt7992-firmware kmod-mt7996e kmod-nat46 kmod-ovpn-backports kmod-phy-airoha-en8811h kmod-phy-mediatek-2p5g kmod-pppol2tp kmod-xfrm-interface libcurl libgcrypt libgmp libgpg-error liblz4 liblzo libminiupnpc libnatpmp libnghttp2 libnl libnl-cli libnl-core libnl-genl libnl-nf libnl-route libopenssl libopenssl-conf libopenssl-devcrypto libopenssl-legacy libpcre2 libqrencode libreadline libssh2 libxml2 luci-app-dawn sing-box luci-app-mosdns luci-app-tailscale-community luci-app-usteer luci-app-zerotier luci-i18n-dashboard-zh-cn luci-i18n-dawn-zh-cn luci-i18n-tailscale-community-zh-cn luci-i18n-usteer-zh-cn luci-i18n-zerotier-zh-cn luci-mod-dashboard luci-nginx luci-proto-gre luci-proto-openvpn luci-proto-relay luci-proto-vti luci-proto-wireguard luci-proto-xfrm luci-theme-argon mt7987-2p5g-phy-firmware nginx-mod-luci nginx-mod-ubus nginx-ssl nginx-ssl-util openvpn-openssl ppp-mod-pppol2tp qrencode relayd tailscale tc-tiny uwsgi uwsgi-cgi-plugin uwsgi-luci-support uwsgi-syslog-plugin vti wireguard-tools wpad-openssl xfrm xl2tpd zerotier luci-app-wol luci-i18n-wol-zh-cn"
 CONFIG_ALL_KMODS=y
 CONFIG_ALL_NONSHARED=y
 CONFIG_BUSYBOX_CUSTOM=y
@@ -104,6 +104,7 @@ CONFIG_LIBCURL_HTTP=y
 CONFIG_LIBCURL_HTTP2=y
 CONFIG_LIBCURL_MBEDTLS=y
 CONFIG_LIBCURL_PROXY=y
+CONFIG_LIBCURL_SMTP=y
 CONFIG_LIBCURL_UNIX_SOCKETS=y
 CONFIG_LIBSSH2_OPENSSL=y
 # CONFIG_LUA_ECO_MBEDTLS is not set
@@ -848,6 +849,7 @@ CONFIG_PACKAGE_kmod-mt7996e=y
 CONFIG_PACKAGE_kmod-nat46=y
 CONFIG_PACKAGE_kmod-natcap=y
 CONFIG_PACKAGE_kmod-natflow=y
+CONFIG_PACKAGE_kmod-natflow-dpi-lib=y
 # CONFIG_PACKAGE_kmod-natsemi is not set
 # CONFIG_PACKAGE_kmod-nbd is not set
 # CONFIG_PACKAGE_kmod-ne2k-pci is not set
@@ -1362,6 +1364,7 @@ CONFIG_PACKAGE_natcapd-client=y
 CONFIG_PACKAGE_natcapd-server=y
 CONFIG_PACKAGE_natflow-auth=y
 CONFIG_PACKAGE_natflow-boot=y
+CONFIG_PACKAGE_natflow-dpi-usage=y
 CONFIG_PACKAGE_natflow-hostacl=y
 CONFIG_PACKAGE_nginx-mod-luci=y
 CONFIG_PACKAGE_nginx-mod-ubus=y
@@ -1372,7 +1375,6 @@ CONFIG_PACKAGE_openvpn-openssl=y
 CONFIG_PACKAGE_ppp-mod-pppol2tp=y
 CONFIG_PACKAGE_ppp-mod-pptp=y
 CONFIG_PACKAGE_pptpd=y
-CONFIG_PACKAGE_proto-bonding=m
 CONFIG_PACKAGE_px5g-mbedtls=y
 # CONFIG_PACKAGE_qosify is not set
 CONFIG_PACKAGE_qrencode=y
