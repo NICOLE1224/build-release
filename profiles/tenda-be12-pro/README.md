@@ -41,10 +41,11 @@ source archive, calculates the package hash, and records the release ID,
 publication time, resolved version, URL, and hash in the build manifest.
 
 `prepare.sh` removes X-WRT's hostapd patch
-`820-ap-remove-a-sta-from-other-radios-before-adding-it-to-the-driver.patch`.
+`999-ap-remove-a-sta-from-other-radios-before-adding-it-to-the-driver.patch`.
 It works around an ath11k firmware crash by removing a station from the other
-radios before adding it to the driver. In an AP MLD every link is a separate
-radio, so the patch deauthenticates the partner links of each MLO client during
-association and no MLO client completes the 4-way handshake. The BE12 Pro uses
-mt7996 and does not need the workaround. The removal is pinned by SHA-256; a
+radios before adding it to the driver. The BE12 Pro uses mt7996 and does not
+need the workaround. The first revision, numbered 820, also deauthenticated the
+partner links of each MLO client during association, so no MLO client completed
+the 4-way handshake. The current revision skips stations of the same AP MLD;
+that has not been tested on the BE12 Pro. The removal is pinned by SHA-256; a
 changed or missing patch fails preparation so that the removal is reviewed.
