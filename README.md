@@ -2,7 +2,40 @@
 
 This branch builds a customized Tenda BE12 Pro image from an exact official
 [`x-wrt/x-wrt`](https://github.com/x-wrt/x-wrt) release tag. It does not require
-long-lived source or feed forks.
+long-lived source or feed forks. It is also the repository's default branch and
+schedules the builds of the other device branches.
+
+## Branches
+
+| Branch | Purpose | Publishes |
+|--------|---------|-----------|
+| `tenda-be12-pro` | Tenda BE12 Pro; schedules every branch | Release |
+| `rax3000m` | CMCC RAX3000M | Release |
+| `ea0326gmp-k2p` | Nokia EA0326GMP and Phicomm K2P | Releases |
+| `test/x-wrt-follow` | BE12 Pro Wi-Fi test build from a pinned X-WRT commit | Actions artifact |
+| other `test/*` | BE12 Pro Wi-Fi comparison builds, not scheduled | Actions artifact |
+| `parallel-jobs` | Left over from upstream `x-wrt/build-release`; unused here | – |
+
+Each device branch is self-contained: it has its own `main.yml`, scripts and
+profile, and changes to one do not reach the others.
+
+## Build flow
+
+```text
+schedule.yml (hourly)
+  └─ .github/schedule-builds.sh      finds out-of-date firmwares
+       └─ main.yml of each branch    clones the X-WRT tag and its feeds
+            ├─ prepare-custom-packages.sh
+            │    └─ prepare.sh       fetches packages, applies patches
+            ├─ configure.sh          expands and checks config.seed
+            ├─ write-provenance.sh   writes build-manifest.txt
+            ├─ build.sh              compiles, then runs upload.sh
+            └─ GitHub release        images, checksums and manifest
+```
+
+`prepare.sh`, `configure.sh` and `write-provenance.sh` are in
+`profiles/tenda-be12-pro`. The other device branches follow the same outline
+with their own scripts.
 
 ## Customization model
 
@@ -64,7 +97,9 @@ release's `build-manifest.txt` with the current dynamic inputs: the newest
 stable Sing-box (BE12 Pro) and the MosDNS branch head (BE12 Pro, RAX3000M). For
 each out-of-date firmware it starts that branch's own `main.yml` with
 `workflow_dispatch`, passing the same X-WRT tag to every build. Changes to
-pinned inputs arrive through branch commits, which those branches build on push.
+pinned inputs arrive through branch commits. `rax3000m` and `ea0326gmp-k2p`
+build those on push. This branch does not: while its release is current, start
+a manual run after changing a pinned input or `config.seed`.
 
 A branch is skipped while one of its builds is queued or running. After a
 failed build it is retried once the branch head changes or six hours have
@@ -96,16 +131,35 @@ Successful runs publish:
 - `build-manifest.txt`, containing exact source, feed, and custom-package
   revisions plus data hashes.
 
-The tracked `release.tag` file is retained for historical compatibility only;
-the workflow neither reads nor updates it. This avoids CI commits and races
-between scheduled builds.
-
 From a clone of this repository, the following helper dispatches a manual run
-for a specified tag. With no argument, it selects the newest official tag:
+for a specified tag. With no argument, it selects the newest official tag.
+`GH_REPO` is needed because this repository is a fork and `gh` otherwise asks
+for a default repository:
 
 ```sh
-sh update-tags.sh 26.04_b202609050853
+GH_REPO=NICOLE1224/build-release sh update-tags.sh 26.04_b202609050853
 ```
+
+### When a build fails
+
+A new X-WRT tag can stop the build on purpose before it compiles, so that the
+change is reviewed. The failed step's log names the cause:
+
+- **`prepare: ... is missing` or `... changed`**: X-WRT renamed, changed or
+  dropped the hostapd patch that `prepare.sh` removes. Read the new version,
+  then update `HOSTAPD_DROP_PATCH` and `HOSTAPD_DROP_PATCH_SHA256` in
+  `sources.env`, or stop removing it.
+- **A patch does not apply**: refresh the file in `patches/` against the new
+  source.
+- **`configure: config.seed drifted`**: review the printed diff and apply it to
+  `config.seed`.
+- **`configure: excluded package is selected`**: disable the package that
+  selects it in `config.seed`. Do not relax `packages.excluded`.
+
+`configure.sh` cannot check the package names inside the
+`CONFIG_TARGET_DEVICE_PACKAGES_...` string of `config.seed`. When a feed drops
+a package, remove its name there too; otherwise the build can fail at the very
+end, while it assembles the root filesystem.
 
 ## Local preparation and build
 
