@@ -6,12 +6,33 @@ selected official X-WRT tag's device configuration. It adds:
 - `luci-app-mosdns`, MosDNS, geo2txt and official GeoIP/GeoSite packages;
 - `luci-app-wol` and etherwake;
 - `luci-app-vlmcsd`, vlmcsd and LuCI Lua compatibility support;
-- the official feeds' `tailscale` client and `luci-app-tailscale-community`.
+- the official feeds' `tailscale` client and `luci-app-tailscale-community`;
+- the official feeds' `avahi-nodbus-daemon` for mDNS reflection between VLANs.
 
 Upstream applications, including OpenClash, remain in the image. MosDNS is
 installed with its upstream default of **disabled**; configure DNS ports and
 forwarding before enabling it alongside OpenClash. Tailscale is managed
 from LuCI (VPN → Tailscale) or with `tailscale up` on the router.
+
+Avahi starts at boot with its upstream default configuration, in which the
+**reflector is off** and no interface is excluded. The upstream image also
+contains `umdns`, which uses the same UDP port 5353. Before using Avahi as a
+reflector, turn `umdns` off on the router. X-WRT's `wizard` service enables it
+again at every boot unless its own option is changed too:
+
+```sh
+uci set wizard.default.umdns='0'
+uci commit wizard
+/etc/init.d/umdns disable
+/etc/init.d/umdns stop
+```
+
+Then set `allow-interfaces` under `[server]` and `enable-reflector=yes` under
+`[reflector]` in `/etc/avahi/avahi-daemon.conf`, listing only the networks that
+may discover each other, and run `/etc/init.d/avahi-daemon restart`.
+`umdns` cannot be left out of the image: both `luci-app-fakemesh`, an upstream
+default, and DAWN depend on it. FakeMesh and DAWN do not work fully without it.
+Both are off by default; `usteer` can coordinate access points without `umdns`.
 
 The existing `tenda-be12-pro` branch and its releases are independent.
 This branch does not build Nokia EA0326GMP, K2P or BE12 Pro.
@@ -64,7 +85,7 @@ that tag's packages and luci feeds. MosDNS follows the head of `MOSDNS_BRANCH` (
 it to preparation as `MOSDNS_RESOLVED_REVISION` (a local run resolves it
 itself), and the commit is recorded in `build-manifest.txt`. The VLMCSd commits
 remain pinned in the same file. The configuration retains upstream default
-applications, selects only the requested device and requires all four new
+applications, selects only the requested device and requires all added
 applications after `make defconfig`. Every package in the selected device's
 image list is also selected for compilation (`m` or `y`); the image list alone
 does not select packages in Kconfig. After `make defconfig`, preparation checks
@@ -74,7 +95,9 @@ The base root filesystem uses `apk-openssl` and `wpad-openssl`, matching the
 official RAX3000M image; the conflicting mbedTLS variants are excluded from
 both root filesystems. Kconfig may still compile an unused fallback as a module.
 Preparation checks X-WRT's generated conflict rules against the base and
-device package sets after `make defconfig`.
+device package sets after `make defconfig`. This also rejects the D-Bus variant
+of Avahi, which conflicts with `avahi-nodbus-daemon`. `umdns` does not conflict
+at package level and stays in the image.
 Unrelated module selections, all-kernel-module builds and SDK builds are omitted.
 
 The manifest records source, feed and custom-package revisions and the

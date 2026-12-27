@@ -72,6 +72,29 @@ class DevicePackagesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required package is not built in: luci-app-mosdns"):
             verify_config.verify(self.source, "cmcc_rax3000m")
 
+    def test_avahi_nodbus_is_installed_next_to_umdns(self):
+        config = self.source / "feeds/x/rom/lede/config.mediatek-filogic-test"
+        config.write_text(config.read_text() + "CONFIG_PACKAGE_umdns=y\n"
+                          "# CONFIG_PACKAGE_avahi-nodbus-daemon is not set\n")
+        for device in sorted(configure.DEVICES):
+            with self.subTest(device=device):
+                text = self.generate(device)
+                self.assertIn("CONFIG_PACKAGE_avahi-nodbus-daemon=y\n", text)
+                self.assertNotIn("# CONFIG_PACKAGE_avahi-nodbus-daemon is not set", text)
+                self.assertRegex(text, r'CONFIG_TARGET_DEVICE_PACKAGES_\S+="[^"]* avahi-nodbus-daemon"')
+                self.assertIn("CONFIG_PACKAGE_umdns=y\n", text)
+                verify_config.verify(self.source, device)
+
+    def test_guard_rejects_dbus_variant_of_avahi(self):
+        metadata = self.source / "tmp/.config-package.in"
+        metadata.write_text(metadata.read_text() + "config PACKAGE_avahi-dbus-daemon\n"
+                            "\tdepends on m || (PACKAGE_libavahi-nodbus-support != y)\n")
+        text = self.generate() + ("CONFIG_PACKAGE_libavahi-nodbus-support=y\n"
+                                  "CONFIG_PACKAGE_avahi-dbus-daemon=y\n")
+        (self.source / ".config").write_text(text)
+        with self.assertRaisesRegex(ValueError, "avahi-dbus-daemon \\+ libavahi-nodbus-support"):
+            verify_config.verify(self.source, "cmcc_rax3000m")
+
     def test_guard_rejects_base_and_device_provider_conflicts(self):
         text = self.generate()
         for preferred, fallback in configure.IMAGE_PROVIDERS.items():
