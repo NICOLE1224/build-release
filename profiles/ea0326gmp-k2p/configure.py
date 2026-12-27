@@ -16,7 +16,7 @@ class Device:
     # Select the provider in the base rootfs too, otherwise omitted modular
     # defaults become built-in on defconfig and conflict at image assembly.
     providers: dict = field(default_factory=dict)
-    # Bootloader artifacts are exported when the build produces them.
+    # Bootloader artifacts that must be exported together with the images.
     artifacts: tuple = ()
 
     @property
@@ -26,7 +26,7 @@ class Device:
 
 COMMON_APPLICATIONS = (
     "luci-app-wol", "etherwake",
-    "luci-app-vlmcsd", "vlmcsd", "luci-compat", "luci-lua-runtime",
+    "luci-app-vlmcsd", "luci-i18n-vlmcsd-zh-cn", "vlmcsd", "luci-compat", "luci-lua-runtime",
 )
 DEVICES = {
     # MT7981B, 128 MiB SPI-NAND: room for the Tailscale client.

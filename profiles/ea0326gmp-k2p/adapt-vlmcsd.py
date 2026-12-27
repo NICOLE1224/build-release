@@ -12,7 +12,7 @@ assert text.count("LUCI_DEPENDS:=+vlmcsd") == 1, "unexpected LuCI dependencies"
 text = text.replace("include ../../luci.mk", "include $(TOPDIR)/feeds/luci/luci.mk")
 text = text.replace("LUCI_DEPENDS:=+vlmcsd", "LUCI_DEPENDS:=+vlmcsd +luci-compat")
 assert text.count("PKG_RELEASE:=6") == 1, "unexpected LuCI package release"
-text = text.replace("PKG_RELEASE:=6", "PKG_RELEASE:=7")
+text = text.replace("PKG_RELEASE:=6", "PKG_RELEASE:=8")
 makefile.write_text(text, newline="\n")
 # The service package owns its configuration, procd init and UCI defaults.
 # The legacy app's defaults also refer to the obsolete kms init script.
@@ -34,6 +34,15 @@ text = text.replace(write, '\tif nixio.fs.writefile("/etc/vlmcsd.ini", value) th
                           '\t\trequire("luci.sys").call("/etc/init.d/vlmcsd reload >/dev/null 2>&1")\n'
                           '\tend')
 config.write_text(text, newline="\n")
+
+# luci.mk ignores the legacy zh-cn directory name; it builds the
+# luci-i18n-vlmcsd-zh-cn package from po/zh_Hans.
+(root / "po/zh-cn").rename(root / "po/zh_Hans")
+translation = root / "po/zh_Hans/vlmcsd.po"
+text = translation.read_text(encoding="utf-8")
+assert text.count("/etc/vlmcsd/vlmcsd.ini") == 2, "unexpected VLMCSd translation"
+translation.write_text(text.replace("/etc/vlmcsd/vlmcsd.ini", "/etc/vlmcsd.ini"),
+                       encoding="utf-8", newline="\n")
 
 controller = root / "luasrc/controller/vlmcsd.lua"
 text = controller.read_text()

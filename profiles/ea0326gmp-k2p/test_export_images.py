@@ -84,9 +84,15 @@ class ImageExportTest(unittest.TestCase):
                     f'{image["sha256"]}  {image["name"]}\n' for image in expected))
                 self.assertEqual(len(list((self.source / "rom").iterdir())), len(expected) + 1)
 
-    def test_bootloader_artifacts_are_optional(self):
-        self.generate_metadata(roles=ROLES["nokia_ea0326gmp"][:2])
-        self.assertEqual(len(exporter.export_images(self.source, TAG, "nokia_ea0326gmp")), 2)
+    def test_incomplete_bootloader_artifacts_are_rejected(self):
+        roles = ROLES["nokia_ea0326gmp"]
+        for present, missing in ((roles[:2], "preloader.bin"), (roles[:3], "bl31-uboot.fip"),
+                                 (roles[:2] + roles[3:], "preloader.bin")):
+            with self.subTest(present=[role[0] for role in present]):
+                self.generate_metadata(roles=present)
+                with self.assertRaisesRegex(ValueError, f"exactly one {missing} artifact, found 0"):
+                    exporter.export_images(self.source, TAG, "nokia_ea0326gmp")
+                self.assertFalse((self.source / "rom").exists())
 
     def test_corrupted_image_is_rejected_before_export(self):
         metadata = self.generate_metadata("phicomm_k2p")

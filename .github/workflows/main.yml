@@ -29,11 +29,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: x-wrt-ea0326gmp-k2p-${{ inputs.device || 'all' }}
-  # A corrected push supersedes an obsolete build of the same device set.
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
 jobs:
   resolve:
     if: github.ref == 'refs/heads/ea0326gmp-k2p'
@@ -91,13 +86,19 @@ jobs:
     needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    concurrency:
+      # A push supersedes the older push build of a device, but never a manual
+      # build. Manual builds of the same device and tag run one at a time.
+      group: >-
+        build-${{ github.event_name }}-${{ matrix.device }}-${{
+        github.event_name == 'push' && 'newest' || needs.resolve.outputs.release_tag }}
+      cancel-in-progress: ${{ github.event_name == 'push' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     env:
       RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
       DEVICE: ${{ matrix.device }}
-      ASSET_TAG: ${{ matrix.device }}-${{ needs.resolve.outputs.release_tag }}
     steps:
       - name: Checkout EA0326GMP/K2P build definition
         uses: actions/checkout@v7
@@ -191,15 +192,54 @@ jobs:
             build-manifest.txt
           if-no-files-found: error
 
+  # Publishing is separate so that superseding a build cannot interrupt it, and
+  # push and manual builds never write the same release at the same time.
+  publish:
+    needs: [resolve, build]
+    # Also run when one device failed: the other one is still published.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: publish-${{ matrix.device }}-${{ needs.resolve.outputs.release_tag }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v8
+        with:
+          # Unlike name, a pattern without a match (failed build) is no error.
+          pattern: x-wrt-${{ matrix.device }}-${{ needs.resolve.outputs.release_tag }}
+          merge-multiple: true
+
+      - name: Verify downloaded firmware
+        id: firmware
+        run: |
+          if [ ! -d x-wrt/rom ]; then
+            echo "::warning::No firmware was built for ${{ matrix.device }}; nothing to publish"
+            echo "found=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test -s build-manifest.txt
+          (cd x-wrt/rom && sha256sum -c ./*.sum)
+          echo "found=true" >>"$GITHUB_OUTPUT"
+
       - name: Publish release assets
+        if: steps.firmware.outputs.found == 'true'
         uses: ncipollo/release-action@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ env.ASSET_TAG }}
+          tag: ${{ matrix.device }}-${{ needs.resolve.outputs.release_tag }}
           commit: ${{ github.sha }}
           name: X-WRT ${{ matrix.device }} ${{ needs.resolve.outputs.release_tag }}
           # rom contains only checked firmware images and their checksum file.
           artifacts: x-wrt/rom/*,build-manifest.txt
           allowUpdates: true
+          # The repository's Latest release belongs to the default branch.
+          makeLatest: 'false'
+          # Do not leave files of an earlier build next to the new checksums.
+          removeArtifacts: true
           replacesArtifacts: true
           artifactErrorsFailBuild: true

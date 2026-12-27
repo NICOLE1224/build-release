@@ -30,6 +30,10 @@ for option in re.findall(r's:option\(Flag, "([^"]+)"', basic):
 config = (app / "luasrc/model/cbi/vlmcsd/config.lua").read_text()
 assert config.count(ini) == 3, "LuCI INI editor does not match the service"
 assert "/etc/init.d/vlmcsd reload" in config, "INI changes must reload the service"
+assert [path.name for path in (app / "po").iterdir()] == ["zh_Hans"], "unexpected LuCI translation directories"
+translated = set(re.findall(r'^msgid "(.+)"$', (app / "po/zh_Hans/vlmcsd.po").read_text(encoding="utf-8"), re.M))
+for text in re.findall(r'translate\("([^"]+)"\)', basic + config):
+    assert text in translated, f"missing Chinese translation: {text}"
 acl = json.loads((app / "root/usr/share/rpcd/acl.d/luci-app-vlmcsd.json").read_text())
 for access in ("read", "write"):
     assert acl["luci-app-vlmcsd"][access]["file"][ini] == [access], "INI ACL mismatch"
@@ -38,4 +42,4 @@ for path in list((app / "root").rglob("*")) + list((app / "luasrc").rglob("*")):
         text = path.read_text()
         assert "/etc/vlmcsd/vlmcsd.ini" not in text, f"obsolete INI path in {path}"
         assert "/etc/init.d/kms" not in text, f"obsolete init script in {path}"
-print("VLMCSd integration verified: unique file ownership, UCI options, INI path, reload and ACL")
+print("VLMCSd integration verified: unique file ownership, UCI options, INI path, reload, translation and ACL")

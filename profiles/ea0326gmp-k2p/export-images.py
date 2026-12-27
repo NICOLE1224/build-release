@@ -32,8 +32,10 @@ def export_images(source: Path, tag: str, device_name: str) -> list[Path]:
         selected.extend(matches)
     for artifact in device.artifacts:
         matches = [image for image in images if image.get("type") == artifact]
-        if len(matches) > 1:
-            raise ValueError(f"ambiguous {artifact} artifact")
+        # Upstream ignores errors when building these files. Never publish an
+        # incomplete bootloader pair.
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one {artifact} artifact, found {len(matches)}")
         selected.extend(matches)
 
     # Validate the entire set before exporting anything. Names come from the
