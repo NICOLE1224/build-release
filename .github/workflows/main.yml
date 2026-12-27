@@ -190,5 +190,7 @@ jobs:
           # firmware images and their versioned checksum file.
           artifacts: x-wrt/rom/*,build-manifest.txt
           allowUpdates: true
+          # The repository's Latest release belongs to the default branch.
+          makeLatest: 'false'
           replacesArtifacts: true
           artifactErrorsFailBuild: true
