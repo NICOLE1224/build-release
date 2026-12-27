@@ -48,8 +48,13 @@ sha256sum -c sha256-26.10_b202609302026.sum
 
 Release tags are `rax3000m-<release_tag>-<device>`. This keeps layouts and
 BE12 Pro assets separate. Rebuilding the same version/layout updates only
-that RAX3000M release. Scheduled builds still run only on the repository's
-existing default BE12 Pro branch.
+that RAX3000M release.
+
+Scheduled builds are started from the default `tenda-be12-pro` branch, because
+GitHub runs scheduled workflows only there. Its `scheduled-builds` workflow
+starts this branch's `main.yml` when the `cmcc_rax3000m` release for the newest
+X-WRT tag is missing or was built from an older MosDNS commit. The two
+`ubootlayout` devices are not scheduled; build them manually.
 
 ## Configuration
 
@@ -94,6 +99,12 @@ git clone --depth 1 --branch "$tag" https://github.com/x-wrt/x-wrt.git x-wrt
 sh prepare-custom-packages.sh x-wrt
 sh profiles/rax3000m/configure.sh x-wrt "$tag" "$device"
 sh profiles/rax3000m/write-provenance.sh x-wrt "$tag" "$device" build-manifest.txt
-cp build.sh upload.sh x-wrt/
-(cd x-wrt && CONFIG_VERSION_NUMBER="$tag" RAX3000M_DEVICE="$device" bash build.sh "$(nproc)")
+export CONFIG_VERSION_NUMBER="$tag" RAX3000M_DEVICE="$device"
+(cd x-wrt && bash ../build.sh "$(nproc)")
+(cd x-wrt && sh ../upload.sh)
 ```
+
+Run both scripts from `x-wrt` without copying them there: `upload.sh` finds
+`profiles/rax3000m` relative to its own location. Despite its name, it uploads
+nothing; it verifies the images and copies them with a checksum file to
+`x-wrt/rom/`, which must be empty or absent.
